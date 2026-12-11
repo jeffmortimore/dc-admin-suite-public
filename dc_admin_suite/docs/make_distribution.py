@@ -166,7 +166,8 @@ REQUIRED_ROOT_FILES = (
 # machine's history and remotes).
 SKIP_DIRS = {"__pycache__", ".git", ".idea", ".vscode", "_removed"}
 SKIP_DIR_PREFIXES = ("_backup", "_to_delete", "DC_ImageDescriptions_",
-                     "DC_OCR_Output_", "DC_FileDownloads_")
+                     "DC_OCR_Output_", "DC_OCR_Checklists_",
+                     "DC_FileDownloads_")
 SKIP_FILE_SUFFIXES = (".pyc", ".pyo", ".log", ".DS_Store")
 SKIP_FILE_PREFIXES = ("DC_",)          # run reports of every module
 
@@ -216,7 +217,7 @@ def _skip(path: Path) -> bool:
     if name.endswith(SKIP_FILE_SUFFIXES):
         return True
     if name.startswith(SKIP_FILE_PREFIXES) and name.endswith(
-            (".xlsx", ".xml", ".txt")):
+            (".xlsx", ".csv", ".xml", ".txt")):
         return True
     return name == "session.json" and path.parent.name == "config"
 
@@ -514,8 +515,8 @@ _SCAN_SKIP_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf",
 
 def _normalized(text: str) -> str:
     """Text as a scan should see it: case folded, and every run of
-    whitespace and comment leaders (# * / and the like) collapsed to one
-    space.
+    whitespace, comment leaders (# * / and the like) and underscores
+    collapsed to one space.
 
     2026-10-02: `app/settings.py` named this institution in a comment
     wrapped across two lines — the first word of the name at the end of
@@ -523,7 +524,10 @@ def _normalized(text: str) -> str:
     substring scan passed it in every generic build since 2026-09-21. A marker is a phrase, and a phrase
     survives a line break; the scan has to as well.
     """
-    return re.sub(r"[\s#*/;<>!-]+", " ", text).casefold()
+    # 1.0.10: the underscore too. A name joined by underscores (a file
+    # or a variable) is the same phrase, and the private-terms scan
+    # already found one there (2026-10-30); this scan did not.
+    return re.sub(r"[\s#*/;<>!_-]+", " ", text).casefold()
 
 
 def _identity_problems(folder: Path) -> list:

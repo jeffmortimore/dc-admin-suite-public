@@ -912,6 +912,91 @@ class Page(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # The DOI & XML Generator: the registry's new fields and its rows
 # ---------------------------------------------------------------------------
+def _doi_record(title, *authors):
+    keys = ("fname", "mname", "lname", "suffix", "institution",
+            "organization")
+    return {"title": title, "pubtitle": "P 2026", "abstract": "",
+            "fpage": "", "lpage": "", "coverpage": BASE + "/c",
+            "fulltext": BASE + "/f", "native": "", "pubdate": "2026-01-02",
+            "doi": "10.0/x." + title, "keywords": [],
+            "authors": [dict(dict.fromkeys(keys, ""), **a) for a in authors]}
+
+
+class DOIContributors(unittest.TestCase):
+    """1.11.1 (decision 23): a single name goes in <surname> alone; an
+    author with no name and no organization leaves the record out of the
+    Crossref file, with a warning, in both builders; never "Unknown"."""
+
+    IDENT = {"depositor_name": "D", "depositor_email": "d@example.edu",
+             "registrant": "R", "publisher": "P"}
+
+    def _people(self, root):
+        ns = "{http://www.crossref.org/schema/" + DOI.CROSSREF_VERSION + "}"
+        out = []
+        for pn in root.iter(ns + "person_name"):
+            out.append(tuple((c.tag.replace(ns, ""), c.text) for c in pn))
+        return out
+
+    def _run(self, conference=False):
+        import xml.etree.ElementTree as ET
+        recs = [_doi_record("a", {"fname": "Ana", "lname": "Ruiz"}),
+                _doi_record("b", {"fname": "Sukarno"}),
+                _doi_record("c", {"fname": "Ana", "lname": "Ruiz"}, {}),
+                _doi_record("d", {"organization": "Lab"})]
+        tmp = tempfile.mkdtemp(prefix="dcdoi-c-")
+        saved = (DOI.harvest, DOI.effective_crossref)
+        DOI.harvest = lambda *a, **k: (["<x/>"], recs)
+        warns, files = [], []
+        entry = {"id": "a-j", "name": "A", "eissn": "1234-5678",
+                 "type": "conference" if conference else "journal"}
+        s = {"journal": "a-j", "volume": "1", "issue": "1", "syear": "",
+             "bepress": False, "crossref": True, "doaj": False,
+             "pubdate": "", "mint": False}
+        real_add = DOI.add_file
+        DOI.add_file = files.append
+        try:
+            DOI.process_xml_set(BASE, {}, self.IDENT, {"a-j": entry}, s,
+                                tmp, "z", warns.append)
+            root = ET.parse(files[0]).getroot()
+        finally:
+            DOI.harvest, DOI.effective_crossref = saved
+            DOI.add_file = real_add
+            shutil.rmtree(tmp, ignore_errors=True)
+        return self._people(root), warns, root
+
+    def test_journal_and_conference_alike(self):
+        for conf in (False, True):
+            people, warns, root = self._run(conf)
+            self.assertEqual(people, [
+                (("given_name", "Ana"), ("surname", "Ruiz")),
+                (("surname", "Sukarno"),)], conf)
+            self.assertEqual(len(warns), 1, warns)
+            self.assertIn("record 3 (c)", warns[0])
+            self.assertNotIn("Unknown", DOI.ET.tostring(root, "unicode"))
+            dois = [e.text for e in root.iter() if e.tag.endswith("}doi")]
+            self.assertEqual(dois, ["10.0/x.a", "10.0/x.b", "10.0/x.d"], conf)
+
+    def test_every_record_nameless_writes_nothing(self):
+        recs = [_doi_record("c", {})]
+        saved = DOI.harvest
+        DOI.harvest = lambda *a, **k: ([], recs)
+        try:
+            with self.assertRaises(DOI.SetError):
+                DOI.process_xml_set(BASE, {}, self.IDENT, {"a-j": {
+                    "id": "a-j", "name": "A", "eissn": "1"}}, {
+                    "journal": "a-j", "volume": "1", "issue": "1",
+                    "bepress": False, "crossref": True, "doaj": False,
+                    "pubdate": "", "mint": False}, tempfile.gettempdir(),
+                    "z", lambda m: None)
+        finally:
+            DOI.harvest = saved
+
+    def test_a_direct_call_is_refused_not_named(self):
+        root = DOI.ET.Element("x")
+        with self.assertRaises(DOI.SetError):
+            DOI.add_contributors(root, _doi_record("e", {}), lambda m: None, 1)
+
+
 class DOIRegistry(unittest.TestCase):
     def test_backfill_and_validation(self):
         reg = DOI.backfill_registry({"journals": [{"id": "a-j", "name": "A"}]})

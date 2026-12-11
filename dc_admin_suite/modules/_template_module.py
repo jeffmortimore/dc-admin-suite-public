@@ -31,7 +31,10 @@ attached to the user's logged-in Chrome.
 # --------------------------------------------------------------------------
 # 1. MANIFEST — the shell reads ONLY this during a scan.
 #    "requires" lists pip package names; the shell's dependency checker
-#    aggregates these across all installed modules.
+#    aggregates these across all installed modules. "tools" (optional,
+#    shell 1.14.0) names programs that are not pip packages — java,
+#    verapdf, tesseract, ghostscript; a module that names any carries the
+#    DC-TOOLS block (see app/dependencies.py) verbatim.
 # --------------------------------------------------------------------------
 MANIFEST = {
     "id": "template-example",

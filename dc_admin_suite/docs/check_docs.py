@@ -270,6 +270,24 @@ def check_public_documents():
                 problem("public", "the footer serves shell v{} and the "
                         "release notes say {}".format(
                             footer[0], list(shell.values())[0]))
+    # The suite's version (2026-12-11: the README still said the last one
+    # after a release): the README's version line names it, and so does the
+    # release notes' top section once it has a date.
+    init = ROOT / "app" / "__init__.py"
+    suite = re.search(r'__version__\s*=\s*"([^"]+)"',
+                      init.read_text(encoding="utf-8")) if init.is_file() else None
+    if suite:
+        said = re.search(r"\*\*Version ([0-9][0-9.]*)\*\*", readme)
+        if not said:
+            problem("public", "the README does not say which version it is")
+        elif said.group(1) != suite.group(1):
+            problem("public", "the suite is {} and the README says Version {}"
+                    .format(suite.group(1), said.group(1)))
+        top = re.search(r"^## ([0-9][0-9.]*) — (.+)$", notes, re.M)
+        if (top and "not yet published" not in top.group(2)
+                and top.group(1) != suite.group(1)):
+            problem("public", "the suite is {} and the release notes' dated "
+                    "top section is {}".format(suite.group(1), top.group(1)))
     return "\n".join(p.read_text(encoding="utf-8", errors="replace")
                      for p in docs.values())
 

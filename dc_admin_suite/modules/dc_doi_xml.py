@@ -151,7 +151,7 @@ MANIFEST = {
     "id": "doi-xml-generator",
     "name": "DOI & XML Generator",
     "description": "Mint article DOIs and output bepress, Crossref 5.4.0, and DOAJ XML for journal issues and yearly proceedings.",
-    "version": "1.11.0",
+    "version": "1.11.1",
     "requires": [],
 }
 
@@ -905,16 +905,25 @@ def add_contributors(parent, record, logf, rec_no):
                                 {"sequence": seq, "contributor_role": "author"})
             org.text = a["organization"]
             continue
+        given = " ".join(p for p in (a["fname"], a["mname"]) if p)
+        surname = " ".join(p for p in (a["lname"], a["suffix"]) if p)
+        if not a["lname"]:
+            # Crossref: a person with a single name has it in <surname>,
+            # alone. 1.11.1: it used to be written twice, given name and
+            # surname, and an author with no name at all became "Unknown".
+            if not given:
+                # process_xml_set() leaves such a record out of the file;
+                # any other caller is refused, never given a made-up name.
+                raise SetError("Record #{}: an author has no name and no "
+                               "organization.".format(rec_no))
+            surname = " ".join(p for p in (given, a["suffix"]) if p)
+            given = ""
+            logf("Record #{}: an author has a single name; written as the "
+                 "surname, as Crossref asks.".format(rec_no))
         pn = ET.SubElement(contribs, "person_name",
                            {"sequence": seq, "contributor_role": "author"})
-        given = " ".join(p for p in (a["fname"], a["mname"]) if p)
         if given:
             ET.SubElement(pn, "given_name").text = given
-        surname = " ".join(p for p in (a["lname"], a["suffix"]) if p)
-        if not surname:
-            surname = given or "Unknown"
-            logf("Record #{}: author with no surname; using {!r}."
-                 .format(rec_no, surname))
         ET.SubElement(pn, "surname").text = surname
         if a["institution"]:
             affs = ET.SubElement(pn, "affiliations")
@@ -938,6 +947,15 @@ def add_doi_data(parent, record, logf, rec_no):
              "omitted.".format(rec_no))
 
 
+def nameless_records(records):
+    """The 1-based numbers of records with an author who has no name and no
+    organization: Crossref cannot be given such an author, and a made-up
+    name is not one, so the record is left out of the Crossref file."""
+    return [i for i, r in enumerate(records, start=1)
+            if any(not (a["fname"] or a["mname"] or a["lname"]
+                        or a["organization"]) for a in r["authors"])]
+
+
 def build_crossref_journal(reg, ident, entry, vol, iss, records, logf):
     root = crossref_root(ident)
     body = root.find("body")
@@ -956,6 +974,8 @@ def build_crossref_journal(reg, ident, entry, vol, iss, records, logf):
         if iss:
             ET.SubElement(ji, "issue").text = str(int(iss))
     for n, rec in enumerate(records, start=1):
+        if rec.get("left_out"):
+            continue
         ja = ET.SubElement(journal, "journal_article",
                            {"publication_type": "full_text"})
         titles = ET.SubElement(ja, "titles")
@@ -1022,6 +1042,8 @@ def build_crossref_conference(reg, ident, entry, vol, iss, records, logf,
     add_publication_date(psm, records[0]["date"])
     ET.SubElement(psm, "noisbn", {"reason": "simple_series"})
     for n, rec in enumerate(records, start=1):
+        if rec.get("left_out"):
+            continue
         cp = ET.SubElement(conf, "conference_paper")
         add_contributors(cp, rec, logf, n)  # contributors precede titles here
         titles = ET.SubElement(cp, "titles")
@@ -1538,6 +1560,17 @@ def process_xml_set(base_url, reg, ident, entries, s, out_dir, stamp, warn):
              "depositing.".format(describe(s), ", ".join(no_url)))
 
     if s["crossref"]:
+        nameless = nameless_records(records)
+        for i in nameless:
+            records[i - 1]["left_out"] = True
+            warn("{}: record {} ({}) has an author with no name and no "
+                 "organization; it was left out of the Crossref file. Add "
+                 "the author's name in Digital Commons, then run the "
+                 "crosswalks again.".format(
+                     describe(s), i, records[i - 1]["title"] or "untitled"))
+        if nameless and len(nameless) == len(records):
+            raise SetError("{}: every record has an author with no name; "
+                           "no Crossref file was written.".format(describe(s)))
         if entry.get("type") == "conference":
             root = build_crossref_conference(reg, ident, entry, s["volume"],
                                              s["issue"], records, log,
@@ -2093,13 +2126,14 @@ function logOffer(txt, what){
   ta.value = txt; ta.hidden = false; ta.focus(); ta.select();
   logSay(what + ' selected below. Press Ctrl+C (Cmd+C) to copy.');
 }
-/* The status line is copied with the log unless the page is idle, when
-   the line is only an instruction, not a result. */
+/* The status line is copied with the log. Idle with nothing logged, the
+   line is only an instruction, so nothing is copied; idle after a run
+   (a harvest ends idle with its summary), it goes with the log. */
 function copyLog(){
   fetch('/api/log', {cache:'no-store'})
     .then(function(r){ return r.ok ? r.text() : Promise.reject(r.status); })
     .then(function(txt){
-      var st = logPhase === 'idle' ? '' : logStatusText();
+      var st = (logPhase === 'idle' && !txt) ? '' : logStatusText();
       if(!txt && !st){ logSay('Nothing has been logged since the last clean start.'); return; }
       var n = logLines(txt);
       var lines = n + ' line' + (n === 1 ? '' : 's');

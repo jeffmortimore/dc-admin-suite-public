@@ -843,8 +843,10 @@ const out = [];
 
 def check_log_copy_in_node(node_bin, group, problems):
     """DC-LOG 2, driven: Copy status and log copies the status line (a link
-    with a path as its label and path) and then the whole run; an idle line
-    is not copied as a result; a page with no log yet copies the status
+    with a path as its label and path) and then the whole run; idle after
+    a run (1.0.10, open item 21: a harvest ends idle with its summary) the
+    line goes with the log, idle with nothing logged nothing is copied; a
+    page with no log yet copies the status
     alone and says so; the fallback box gets the same text; logShow()
     writes only what changed; logAttr() escapes for an attribute."""
     if not group:
@@ -864,8 +866,9 @@ def check_log_copy_in_node(node_bin, group, problems):
     want = [
         json.dumps("Status:\n" + status + "\n\nLog:\nl1\nl2\n"),
         "The status and the whole current run, 2 lines, copied to the clipboard.",
-        json.dumps("l1\nl2\n"),
-        "The whole current run, 2 lines, copied to the clipboard.",
+        json.dumps("Status:\n" + status + "\n\nLog:\nl1\nl2\n"),
+        "The status and the whole current run, 2 lines, copied to the "
+        "clipboard.",
         "null|Nothing has been logged since the last clean start.",
         json.dumps("Status:\n" + status + "\n"),
         "The status line copied to the clipboard. Nothing has been logged "
@@ -3772,6 +3775,438 @@ def check_config_scan(node_bin, problems):
     return 2
 
 
+TOOLS_PY_RE = re.compile(r"# ---- DC-TOOLS (\d+) -+\n.*?# ---- /DC-TOOLS -+\n",
+                         re.S)
+
+
+def _manifest_tools(src):
+    """MANIFEST["tools"] read with ast, or None when it names none."""
+    for node in ast.parse(src).body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and getattr(node.targets[0], "id", "") == "MANIFEST"):
+            return ast.literal_eval(node.value).get("tools")
+    return None
+
+
+def _tools_import(label):
+    import importlib.util
+    path = SUITE / label
+    name = "_dctools_" + path.stem
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def check_tools_blocks(problems):
+    """DC-TOOLS 1 (shell 1.14.0). The shell's dependency check carries it,
+    and so does every module whose MANIFEST names programs (found by ast,
+    never from a list) and no other module; every copy is the same text;
+    every name a MANIFEST gives is one the block knows. Returns
+    {label: imported copy}."""
+    labels = ["app/dependencies.py"]
+    for path in sorted((SUITE / "modules").glob("dc_*.py")):
+        label = "modules/" + path.name
+        src = path.read_text(encoding="utf-8")
+        if _manifest_tools(src):
+            labels.append(label)
+        elif TOOLS_PY_RE.search(src):
+            problems.append("{}: carries DC-TOOLS but its MANIFEST names no "
+                            "programs".format(label))
+    if len(labels) < 2:
+        problems.append("DC-TOOLS: no module names programs in its MANIFEST "
+                        "(the OCR toolkit has since 1.14.0)")
+    blocks = {}
+    for label in labels:
+        src = (SUITE / label).read_text(encoding="utf-8")
+        blocks[label] = _one_block(label, src, TOOLS_PY_RE, "DC-TOOLS",
+                                   problems)
+    _agree(blocks, "DC-TOOLS", problems)
+    copies = {}
+    for label in labels:
+        try:
+            copies[label] = _tools_import(label)
+        except Exception as e:                       # report, never raise
+            problems.append("{}: could not be imported to drive DC-TOOLS "
+                            "({}: {})".format(label, e.__class__.__name__, e))
+    for label in labels[1:]:
+        if label not in copies:
+            continue
+        known = set(copies[label].TOOL_NAMES)
+        for name in _manifest_tools(
+                (SUITE / label).read_text(encoding="utf-8")) or []:
+            if name not in known:
+                problems.append("{}: its MANIFEST names {!r}, which DC-TOOLS "
+                                "does not know".format(label, name))
+    return copies
+
+
+class _ToolRun:
+    """A stand-in for subprocess.run that records each call."""
+
+    def __init__(self, stdout="", stderr="", exc=None):
+        self.calls, self.stdout, self.stderr, self.exc = [], stdout, stderr, exc
+
+    def __call__(self, args, **kw):
+        self.calls.append((list(args), kw))
+        if self.exc is not None:
+            raise self.exc
+        return _ToolDone(self.stdout, self.stderr)
+
+
+class _ToolDone:
+    def __init__(self, stdout, stderr):
+        self.stdout, self.stderr, self.returncode = stdout, stderr, 0
+
+
+def _tool_file(folder, name):
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, name)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n")
+    os.chmod(path, 0o755)
+    return path
+
+
+def _no_which(_name):
+    return None
+
+
+def _tools_cases():
+    """(name, case) pairs; each case(M, tmp) returns a problem or ""."""
+    cases = []
+
+    def case(fn):
+        cases.append((fn.__name__, fn))
+        return fn
+
+    @case
+    def java_off_path_by_java_home(M, tmp):
+        exe = _tool_file(os.path.join(tmp, "jdk", "bin"), "java")
+        run = _ToolRun(stderr='openjdk version "21.0.2" 2024-01-16\n')
+        i = M.tool_check("java", env={"JAVA_HOME": os.path.join(tmp, "jdk")},
+                         home=tmp, windows=False, which=_no_which, run=run)
+        if (i["path"], i["present"], i["on_path"], i["version"],
+                i["major"]) != (exe, True, False, "21.0.2", 21):
+            return "found {!r}".format(i)
+        if run.calls[0][0] != [exe, "-version"] or \
+                run.calls[0][1].get("timeout") != M.TOOL_TIMEOUT:
+            return "asked {!r}".format(run.calls)
+        if M.tool_problem(i) or M.tool_advice(i, windows=True, home=tmp):
+            return "a usable Java was given a problem or advice"
+        return ""
+
+    @case
+    def java_too_old(M, tmp):
+        exe = _tool_file(os.path.join(tmp, "bin"), "java")
+        i = M.tool_check("java", env={}, home=tmp, windows=True,
+                         which=lambda n: exe if n == "java" else None,
+                         run=_ToolRun(stderr='java version "1.8.0_381"\n'))
+        if i["major"] != 8 or not i["on_path"]:
+            return "found {!r}".format(i)
+        if "older than 11" not in M.tool_problem(i):
+            return "problem {!r}".format(M.tool_problem(i))
+        cmds = [c for _t, c in M.tool_advice(i, windows=True, home=tmp)]
+        if not any("EclipseAdoptium.Temurin.21.JRE" in c for c in cmds):
+            return "advice {!r}".format(cmds)
+        return ""
+
+    @case
+    def java_that_prints_no_version(M, tmp):
+        exe = _tool_file(os.path.join(tmp, "bin"), "java")
+        said = "The operation couldn't be completed. Unable to locate a Java Runtime."
+        i = M.tool_check("java", env={}, home=tmp, windows=False,
+                         which=lambda n: exe if n == "java" else None,
+                         run=_ToolRun(stderr=said + "\n"))
+        if not i["present"] or i["error"] != "printed no version: " + said:
+            return "a silent Java read {!r}".format(i)
+        stub = dict(i, path="/usr/bin/java")
+        first = (M.tool_advice(stub, windows=False, home=tmp) or [("", "")])[0]
+        if not first[0].startswith("On macOS, /usr/bin/java is there"):
+            return "macOS stub advice {!r}".format(first)
+        return ""
+
+    @case
+    def absent_is_a_result(M, tmp):
+        for name in M.TOOL_NAMES:
+            i = M.tool_check(name, env={}, home=os.path.join(tmp, "nohome"),
+                             windows=True, which=_no_which,
+                             run=_ToolRun(exc=AssertionError("ran")))
+            if i["present"] or i["error"] or M.tool_problem(i):
+                return "{}: absent read {!r}".format(name, i)
+        mac = M.tool_advice({"name": "tesseract", "present": False},
+                            windows=False, home=tmp)
+        win = M.tool_advice({"name": "tesseract", "present": False},
+                            windows=True, home=tmp)
+        if ("Install it in Terminal:", "brew install tesseract") not in mac:
+            return "macOS advice {!r}".format(mac)
+        if ("Install it in PowerShell:",
+                "winget install -e --id UB-Mannheim.TesseractOCR") not in win:
+            return "Windows advice {!r}".format(win)
+        return ""
+
+    @case
+    def tesseract_off_path_on_windows(M, tmp):
+        pf = os.path.join(tmp, "pf")
+        exe = _tool_file(os.path.join(pf, "Tesseract-OCR"), "tesseract.exe")
+        i = M.tool_check("tesseract", env={"ProgramFiles": pf,
+                                           "ProgramFiles(x86)": tmp + "x"},
+                         home=tmp, windows=True, which=_no_which,
+                         run=_ToolRun(stdout="tesseract 5.3.4\n leptonica-1.84.1\n"))
+        if (i["path"], i["on_path"], i["version"]) != (exe, False, "5.3.4"):
+            return "found {!r}".format(i)
+        if not M.tool_problem(i).startswith("found at " + exe):
+            return "problem {!r}".format(M.tool_problem(i))
+        cmd = M.tool_advice(i, windows=True, home=tmp)[0][1]
+        if "SetEnvironmentVariable" not in cmd or \
+                os.path.dirname(exe) not in cmd:
+            return "PATH advice {!r}".format(cmd)
+        return ""
+
+    @case
+    def ghostscript_newest_folder(M, tmp):
+        pf = os.path.join(tmp, "pf")
+        _tool_file(os.path.join(pf, "gs", "gs9.56.1", "bin"), "gswin64c.exe")
+        new = _tool_file(os.path.join(pf, "gs", "gs10.02.1", "bin"),
+                         "gswin64c.exe")
+        found, on_path = M.tool_find("ghostscript", env={"ProgramFiles": pf},
+                                     home=tmp, windows=True, which=_no_which)
+        return "" if (found, on_path) == (new, False) else \
+            "found {!r}, not gs10.02.1".format(found)
+
+    @case
+    def tesseract_on_path(M, tmp):
+        exe = _tool_file(os.path.join(tmp, "bin"), "tesseract")
+        i = M.tool_check("tesseract", env={}, home=tmp, windows=False,
+                         which=lambda n: exe if n == "tesseract" else None,
+                         run=_ToolRun(stdout="tesseract 5.5.0\n"))
+        if not i["on_path"] or M.tool_problem(i) or M.tool_advice(i):
+            return "on PATH read {!r}".format(i)
+        return ""
+
+    @case
+    def verapdf_named_first(M, tmp):
+        named = _tool_file(os.path.join(tmp, "named"), "verapdf")
+        other = _tool_file(os.path.join(tmp, "bin"), "verapdf")
+        i = M.tool_check("verapdf", env={"DC_VERAPDF": named}, home=tmp,
+                         windows=False, which=lambda n: other,
+                         run=_ToolRun(stdout="veraPDF 1.30.3\nBuilt: 2025\n"))
+        if (i["path"], i["version"]) != (named, "1.30.3"):
+            return "found {!r}".format(i)
+        return ""
+
+    @case
+    def batch_file_with_a_command_character(M, tmp):
+        bat = _tool_file(os.path.join(tmp, "a&b"), "verapdf.bat")
+        run = _ToolRun(exc=AssertionError("ran"))
+        i = M.tool_check("verapdf", env={"DC_VERAPDF": bat}, home=tmp,
+                         windows=True, which=_no_which, run=run)
+        if run.calls or not i["error"].startswith("not asked its version"):
+            return "ran or read {!r}".format(i)
+        return ""
+
+    @case
+    def no_answer_and_no_start(M, tmp):
+        exe = _tool_file(os.path.join(tmp, "bin"), "gs")
+        which = lambda n: exe if n == "gs" else None          # noqa: E731
+        late = M.tool_check("ghostscript", env={}, home=tmp, windows=False,
+                            which=which, run=_ToolRun(
+                                exc=subprocess.TimeoutExpired("gs", 30)))
+        dead = M.tool_check("ghostscript", env={}, home=tmp, windows=False,
+                            which=which, run=_ToolRun(exc=OSError("no")))
+        if late["error"] != "did not answer within {} s".format(
+                M.TOOL_TIMEOUT) or not late["present"]:
+            return "timeout read {!r}".format(late)
+        if dead["error"] != "could not be started (OSError)":
+            return "OSError read {!r}".format(dead)
+        return ""
+
+    @case
+    def a_name_it_does_not_know(M, tmp):
+        i = M.tool_check("acrobat", env={}, home=tmp, windows=True,
+                         which=_no_which, run=_ToolRun(exc=AssertionError()))
+        return "" if (not i["present"] and i["error"]) else \
+            "unknown name read {!r}".format(i)
+
+    return cases
+
+
+def check_tools_driven(copies, problems):
+    """Every copy of DC-TOOLS through the same cases, then the shell's
+    run_check() with its program check faked. Returns the case count."""
+    cases = _tools_cases()
+    for label, M in copies.items():
+        for name, fn in cases:
+            tmp = tempfile.mkdtemp(prefix="dctools-")
+            try:
+                said = fn(M, tmp)
+            except Exception as e:                   # report, never raise
+                said = "raised {}: {}".format(e.__class__.__name__, e)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            if said:
+                problems.append("{}: DC-TOOLS {}: {}".format(label, name, said))
+    D = copies.get("app/dependencies.py")
+    if D is None:
+        return len(cases)
+    absent = {"present": False, "path": "", "on_path": False, "version": "",
+              "major": None, "error": ""}
+    real = D.tool_check
+    D.tool_check = lambda name: dict(absent, name=name)
+    try:
+        mods = [{"name": "Toolkit", "requires": [], "error": "",
+                 "tools": ["verapdf", "java"]},
+                {"name": "Other", "requires": [], "error": "",
+                 "tools": ["java"]},
+                {"name": "Broken", "requires": [], "error": "bad",
+                 "tools": ["tesseract"]}]
+        r = D.run_check(mods)
+        none = D.run_check([{"name": "Plain", "requires": [], "error": ""}])
+    finally:
+        D.tool_check = real
+    rows = r.get("tools") or []
+    if [t["name"] for t in rows] != ["java", "verapdf"]:
+        problems.append("shell run_check: programs {!r}, not java then "
+                        "verapdf (a broken module's are left out)".format(
+                            [t.get("name") for t in rows]))
+    elif rows[0]["needed_by"] != ["Other", "Toolkit"]:
+        problems.append("shell run_check: java needed by {!r}".format(
+            rows[0]["needed_by"]))
+    if not r.get("all_ok") or r.get("tools_ok") is not False:
+        problems.append("shell run_check: an absent program changed all_ok "
+                        "({!r}) or left tools_ok {!r}".format(
+                            r.get("all_ok"), r.get("tools_ok")))
+    if rows and not all(set(a) == {"text", "cmd"}
+                        for t in rows for a in t["advice"]):
+        problems.append("shell run_check: advice rows are not {text, cmd}")
+    if none.get("tools") != [] or none.get("tools_ok") is not True:
+        problems.append("shell run_check: no programs named read {!r} / {!r}"
+                        .format(none.get("tools"), none.get("tools_ok")))
+    # The shell's real scan carries each module's programs to run_check.
+    sys.path.insert(0, str(SUITE))
+    from app import module_registry as Reg
+    scanned = {m["file"]: m for m in Reg.scan_modules()}
+    for label in copies:
+        if not label.startswith("modules/"):
+            continue
+        want = _manifest_tools((SUITE / label).read_text(encoding="utf-8"))
+        got = (scanned.get(label.split("/", 1)[1]) or {}).get("tools")
+        if got != want:
+            problems.append("app/module_registry.py: the scan read {}'s "
+                            "programs as {!r}, not {!r}".format(label, got,
+                                                               want))
+    return len(cases) + 2
+
+
+def _node_json(node_bin, js):
+    with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8",
+                                     delete=False) as fh:
+        fh.write(js)
+        tmp = fh.name
+    try:
+        done = subprocess.run([node_bin, tmp], capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=60)
+    finally:
+        os.unlink(tmp)
+    if done.returncode:
+        return None, (done.stderr or "").strip()[-300:]
+    return json.loads(done.stdout), ""
+
+
+def check_tools_in_node(node_bin, problems):
+    """The shell's renderDeps() and toolCell(), and the toolkit's
+    renderTools(), each taken from its page and run in node."""
+    src = "\n".join(SCRIPT_RE.findall(page_html("app/ui.py", "APP_HTML") or ""))
+    esc_at = src.find("const esc = ")
+    parts = [_js_function(src, "toolCell"), _js_function(src, "renderDeps")]
+    if esc_at < 0 or not all(parts):
+        problems.append("shell: esc(), toolCell() or renderDeps() not found")
+        return 0
+    esc = src[esc_at:src.find(";\n", esc_at) + 1]
+    js = esc + "\n" + "\n".join(parts) + r"""
+const out = [];
+function setStatus(el, kind, html){ out.push({kind: kind, html: html}); }
+const base = {module_count: 1, missing: [], deps: [], chromedriver: null,
+  chromedriver_advice: [], advice: [], python: "3.14", all_ok: true};
+const java = {name: "java", present: true, path: "/j/java", version: "21.0.2",
+  problem: "", error: "", needed_by: ["OCR"], advice: []};
+const vera = {name: "verapdf", present: false, path: "", version: "",
+  problem: "", error: "", needed_by: ["OCR"],
+  advice: [{text: "Check it:", cmd: "~/verapdf/verapdf --version"}]};
+const tess = {name: "tesseract", present: true, path: "C:/T <x>/tesseract.exe",
+  version: "5.3.4", problem: "found at C:/T <x>, but not on PATH", error: "",
+  needed_by: ["OCR"], advice: []};
+renderDeps(Object.assign({}, base, {tools: [java, vera]}), null);
+renderDeps(Object.assign({}, base, {tools: []}), null);
+renderDeps(Object.assign({}, base, {tools: [tess]}), null);
+renderDeps(Object.assign({}, base, {all_ok: false, missing: ["pikepdf"],
+  tools: [java]}), null);
+console.log(JSON.stringify(out));
+"""
+    got, err = _node_json(node_bin, js)
+    if got is None:
+        problems.append("shell: the Programs table did not run in node: " + err)
+        return 0
+    want = [
+        ("good", ["All Python packages are installed.",
+                  "Programs modules run (optional)",
+                  '<span class="pill ok">found</span> 21.0.2 at <code>/j/java</code>',
+                  '<span class="pill na">not found</span>',
+                  '<pre class="cmd" tabindex="0">~/verapdf/verapdf --version</pre>'],
+         ["All dependencies are installed."]),
+        ("good", ["All dependencies are installed."], ["Programs modules run"]),
+        ("good", ['<span class="pill no">found, not usable</span>',
+                  "found at C:/T &lt;x&gt;, but not on PATH"], ["<x>"]),
+        ("bad", ["Missing package: pikepdf", "Programs modules run"],
+         ["All Python packages"]),
+    ]
+    for n, ((kind, has, lacks), seen) in enumerate(zip(want, got), 1):
+        if seen["kind"] != kind:
+            problems.append("shell Programs case {}: tone {!r}, not {!r}"
+                            .format(n, seen["kind"], kind))
+        for h in has:
+            if h not in seen["html"]:
+                problems.append("shell Programs case {}: lacks {!r}".format(n, h))
+        for h in lacks:
+            if h in seen["html"]:
+                problems.append("shell Programs case {}: shows {!r}".format(n, h))
+    cases = len(want)
+    # The toolkit's chips.
+    page = next((html for label, html in
+                 ((rel, page_html(rel, var)) for rel, var in PAGE_SOURCES)
+                 if label.endswith("dc_ocr_toolkit.py")), None)
+    fn = _js_function("\n".join(SCRIPT_RE.findall(page or "")), "renderTools")
+    if not fn:
+        problems.append("modules/dc_ocr_toolkit.py: renderTools() not found")
+        return cases
+    js = fn + r"""
+let tools = {};
+const kids = [];
+const toolchips = {set textContent(v){ kids.length = 0; },
+                   append(el){ kids.push(el); }};
+const document = {createElement(){ return {className: "", textContent: ""}; }};
+renderTools({pikepdf: true, java: "", verapdf: "/v/verapdf", tesseract: false},
+  {verapdf: "found, but no Java 11 or later was found on this computer",
+   tesseract: "found at C:/T, but not on PATH"});
+console.log(JSON.stringify(kids));
+"""
+    got, err = _node_json(node_bin, js)
+    if got is None:
+        problems.append("modules/dc_ocr_toolkit.py: renderTools() did not run "
+                        "in node: " + err)
+        return cases
+    want = [("chip", "pikepdf ✓"), ("chip miss", "java missing"),
+            ("chip miss", "verapdf — found, but no Java 11 or later was "
+                          "found on this computer"),
+            ("chip miss", "tesseract — found at C:/T, but not on PATH")]
+    seen = [(k["className"], k["textContent"]) for k in got]
+    if seen != want:
+        problems.append("modules/dc_ocr_toolkit.py: tool chips {!r}, not {!r}"
+                        .format(seen, want))
+    return cases + 1
+
+
 def main():
     node_bin = shutil.which("node")
     if not node_bin:
@@ -3830,6 +4265,9 @@ def main():
     applied += check_config_settle(problems)
     applied += check_config_readback(problems)
     scanned = check_config_scan(node_bin, problems)
+    tool_copies = check_tools_blocks(problems)
+    tool_cases = check_tools_driven(tool_copies, problems)
+    tool_cases += check_tools_in_node(node_bin, problems)
 
     print("Served pages — verification")
     print("  pages checked: {}".format(len(PAGE_SOURCES)))
@@ -3886,6 +4324,12 @@ def main():
         print("  {} module(s) read the journal registry and carry the one"
               .format(len(issue_group)))
         print("  DC-ISSUE block, driven alike.")
+        print("  {} copies of the DC-TOOLS block (the shell and each module"
+              .format(len(tool_copies)))
+        print("  that names programs) agree, and each was driven through")
+        print("  {} cases: found on PATH and off it, too old, silent,"
+              .format(tool_cases))
+        print("  absent, and the shell's Programs table in node.")
         print("  {} module(s) with a log carry the one DC-LOG block; each was".format(len(group)))
         print("  driven: Copy log is the whole run, Clear is refused during")
         print("  a run and keeps what is loaded, and one start of many wins.")

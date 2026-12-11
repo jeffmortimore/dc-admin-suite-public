@@ -1642,13 +1642,14 @@ function logOffer(txt, what){
   ta.value = txt; ta.hidden = false; ta.focus(); ta.select();
   logSay(what + ' selected below. Press Ctrl+C (Cmd+C) to copy.');
 }
-/* The status line is copied with the log unless the page is idle, when
-   the line is only an instruction, not a result. */
+/* The status line is copied with the log. Idle with nothing logged, the
+   line is only an instruction, so nothing is copied; idle after a run
+   (a harvest ends idle with its summary), it goes with the log. */
 function copyLog(){
   fetch('/api/log', {cache:'no-store'})
     .then(function(r){ return r.ok ? r.text() : Promise.reject(r.status); })
     .then(function(txt){
-      var st = logPhase === 'idle' ? '' : logStatusText();
+      var st = (logPhase === 'idle' && !txt) ? '' : logStatusText();
       if(!txt && !st){ logSay('Nothing has been logged since the last clean start.'); return; }
       var n = logLines(txt);
       var lines = n + ' line' + (n === 1 ? '' : 's');

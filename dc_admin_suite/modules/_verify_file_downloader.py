@@ -148,18 +148,18 @@ BASE = "https://digitalcommons.example.edu"
 def test_content_link_type():
     cases = [
         ("query native",
-         "/cgi/viewcontent.cgi?article=1000&context=photo-gallery161"
+         "/cgi/viewcontent.cgi?article=1000&context=example-gallery-a"
          "&type=native", "native"),
         ("query pdf with extras",
          "/cgi/viewcontent.cgi?article=12&context=series&type=pdf"
          "&unstamped=yes&date=1699999999&preview_mode=1", "pdf"),
         ("path form native",
-         "/context/photo-gallery161/article/1000/type/native/viewcontent",
+         "/context/example-gallery-a/article/1000/type/native/viewcontent",
          "native"),
         ("path form, type last segment",
          "/context/c/article/9/type/native", "native"),
         ("bare link, no type at all",
-         "/cgi/viewcontent.cgi?article=1000&context=photo-gallery161", ""),
+         "/cgi/viewcontent.cgi?article=1000&context=example-gallery-a", ""),
         ("additional file, query",
          "/cgi/viewcontent.cgi?filename=2&type=additional"
          "&preview_mode=1", "additional"),
@@ -185,16 +185,16 @@ def test_content_link_type():
 def test_native_variant():
     # A query-form link is rewritten into the PATH form, not given
     # "&type=native". The CGI ignores that parameter and answers with the
-    # "No PDF has been provided" page — verified against photo-gallery25
-    # article 1000 on 2026-09-07. This assertion previously pinned the
+    # "No PDF has been provided" page — verified against a live gallery
+    # record whose only file is its native image. This assertion previously pinned the
     # broken shape, which is how the defect survived 95 green tests.
     check("native_variant · query form is rewritten to the path form",
           M.native_variant(BASE + "/cgi/viewcontent.cgi?article=1&context=c"),
           BASE + "/context/c/article/1/type/native/viewcontent?preview_mode=1")
     check("native_variant · query form keeps extra parameters out of it",
           M.native_variant(BASE + "/cgi/viewcontent.cgi?article=1000"
-                                  "&context=photo-gallery25&preview_mode=1"),
-          BASE + "/context/photo-gallery25/article/1000/type/native"
+                                  "&context=example-gallery-b&preview_mode=1"),
+          BASE + "/context/example-gallery-b/article/1000/type/native"
                  "/viewcontent?preview_mode=1")
     check("native_variant · no fallback without both article and context",
           M.native_variant(BASE + "/cgi/viewcontent.cgi?article=1"), "")
@@ -250,7 +250,7 @@ def test_parse_pickvers():
     #     gallery item looks like. v1.1 discarded this link and downloaded
     #     nothing even in all-versions mode.
     html = _pickvers_html([
-        ['<a href="/context/photo-gallery161/article/1000/type/native'
+        ['<a href="/context/example-gallery-a/article/1000/type/native'
          '/viewcontent">GAS009628.CR2</a>']])
     revs = M.parse_pickvers(html)
     check("pickvers · native-only row yields one file",
@@ -465,10 +465,10 @@ def test_build_filename():
 
     # The Image Description Generator parses <ctx>_<article>_… back out of
     # this name. Extension may change; token order may not.
-    name = M.build_filename("photo-gallery161", "1000", "native", "public",
+    name = M.build_filename("example-gallery-a", "1000", "native", "public",
                             "current", "", "", png)
     check_true("filename · leading tokens still <ctx>_<article>_<kind>",
-               name.startswith("photo-gallery161_1000_native_"), name)
+               name.startswith("example-gallery-a_1000_native_"), name)
 
 
 # ---------------------------------------------------------------------------
@@ -482,8 +482,8 @@ def test_native_file_url():
     native-only record on 2026-09-07.
     """
     check("native_file_url is the path form",
-          M.native_file_url(BASE, "photo-gallery25", "1000"),
-          BASE + "/context/photo-gallery25/article/1000/type/native"
+          M.native_file_url(BASE, "example-gallery-b", "1000"),
+          BASE + "/context/example-gallery-b/article/1000/type/native"
                  "/viewcontent?preview_mode=1")
     check_true("native_file_url is not the query form",
                "viewcontent.cgi?" not in M.native_file_url(BASE, "c", "1"),
@@ -6395,10 +6395,15 @@ class _FakeBrowser:
                 except OSError as e:
                     self.fixture_errors.append("{}: {}".format('timed_clear', e))
 
-            t = _th.Timer(delay, _clear)
-            t.daemon = True
-            t.start()
-            self._timers.append(t)
+            if self.timer_clock is not None:
+                # On _DLClock: the person clears the prompt when the
+                # module's own waiting has let that much time pass.
+                self.timer_clock.after(delay, _clear)
+            else:
+                t = _th.Timer(delay, _clear)
+                t.daemon = True
+                t.start()
+                self._timers.append(t)
         if tab.stall:
             # No page, no file — just a navigation that ran out of
             # patience, which is exactly what a slow interstitial looks
@@ -6416,6 +6421,67 @@ class _FakeBrowser:
             os.replace(tmp, os.path.join(self.folder, name))
             # A real download never finishes its navigation.
             raise _FakeBrowser.TimeoutException("page load timeout")
+
+
+_FakeBrowser.timer_clock = None
+
+
+class _DLClock:
+    """The clock of the timed-prompt checks: time passes only when someone
+    sleeps — the module, or the hold through this file's `time` — and the
+    fake browser's timed events (a person clearing a prompt) fire when that
+    time passes them. Which comes first therefore never depends on how fast
+    the machine running the checks is. (Open item 11: with the real clock
+    and a real timer thread, a loaded Windows runner twice let the file
+    land before the second look began, and a passing module read as a
+    failing one.) It starts at the real time, so a comparison with a
+    file's modification time still means what it means."""
+
+    import time as _real
+
+    def __init__(self):
+        self.now = self._real.time()
+        self.events = []
+
+    def time(self):
+        return self.now
+
+    def monotonic(self):
+        return self.now
+
+    def after(self, delay, fn):
+        self.events.append((self.now + max(0.0, delay), fn))
+        self.events.sort(key=lambda e: e[0])
+
+    def sleep(self, seconds):
+        end = self.now + max(0.0, seconds)
+        while self.events and self.events[0][0] <= end:
+            at, fn = self.events.pop(0)
+            self.now = max(self.now, at)
+            fn()
+        self.now = end
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _on_dl_clock(check_fn):
+    """Runs a timed-prompt check on one _DLClock: the module's time, this
+    file's time (the hold's sleep and now) and the fake browser's timed
+    events. Put back however the check ends."""
+    import functools
+
+    @functools.wraps(check_fn)
+    def run():
+        clock = _DLClock()
+        g = globals()
+        saved = (M.time, g["time"], _FakeBrowser.timer_clock)
+        M.time, g["time"], _FakeBrowser.timer_clock = clock, clock, clock
+        try:
+            return check_fn()
+        finally:
+            M.time, g["time"], _FakeBrowser.timer_clock = saved
+    return run
 
 
 def _browser_fetcher(folder, script, clock=None, clear_after=None,
@@ -7538,6 +7604,33 @@ def test_the_modules_wording_names_no_vendor_and_no_agreement():
                "verify that you are present" in lowered, "")
 
 
+def test_the_identity_scan_finds_a_name_joined_by_underscores():
+    """Open item 18 (1.0.10): the identity scan folds the underscore as
+    the private-terms scan does, driven through the build's own scan of a
+    folder with a probe marker, not by reading its pattern."""
+    build = _private_terms()
+    check("identity . an underscored name folds to the phrase",
+          [build._normalized(t).strip() for t in (
+              "alpha_beta", "Alpha__Beta", "# alpha_ beta")],
+          ["alpha beta", "alpha beta", "alpha beta"])
+    real = build.identity_markers
+    build.identity_markers = lambda *a, **k: ["Alpha Beta"]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "fixture_alpha_beta_12.py").write_text(
+                "NAME = 'x_alpha_beta_y'\n", encoding="utf-8")
+            (base / "clean.py").write_text("alphabeta = 1\n",
+                                           encoding="utf-8")
+            import io, contextlib
+            with contextlib.redirect_stdout(io.StringIO()):
+                found = build._identity_problems(base)
+    finally:
+        build.identity_markers = real
+    check("identity . the scan finds the underscored name and only it",
+          [f.split(" ")[0] for f in found], ["fixture_alpha_beta_12.py"])
+
+
 def test_a_built_copy_unzips_on_windows():
     """No path in a build is too long for Windows' built-in unzip, and the
     build's final check refuses one that is. A field template named for
@@ -7602,6 +7695,7 @@ def test_both_endpoints_refuse_a_fetch_path_they_cannot_take():
                and src.count('"verify_window"') >= 2, "")
 
 
+@_on_dl_clock
 def test_a_prompt_is_seen_while_the_run_waits_for_the_file():
     """The defect the first live run exposed, and the reason for
     BROWSER_OBSERVE.
@@ -8492,6 +8586,7 @@ def test_arriving_means_since_this_fetch_began():
         check("arriving . a new transfer does count", f.arriving(), True)
 
 
+@_on_dl_clock
 def test_whatever_ended_the_hold_a_transfer_in_progress_is_waited_for():
     """One rule, exercised on both ways a hold can end.
 
@@ -8520,6 +8615,7 @@ def test_whatever_ended_the_hold_a_transfer_in_progress_is_waited_for():
         check("one-rule . with one prompt recorded", len(v.prompts), 1)
 
 
+@_on_dl_clock
 def test_a_frozen_challenge_page_is_not_a_new_prompt_every_time():
     """The most expensive defect of the week, and the cheapest to state.
 
@@ -10766,6 +10862,7 @@ def test_a_challenge_the_network_meets_is_not_a_hold():
             M.reset_rate_state()
 
 
+@_on_dl_clock
 def test_a_challenge_the_browser_shows_is_still_a_hold():
     """The other half of the pair, checked in the same breath.
 
@@ -13480,6 +13577,7 @@ def main():
                test_a_rerun_nobody_verifies_stops_without_calling_it_a_failure,
                test_the_page_offers_the_fetch_path_and_the_window,
                test_the_modules_wording_names_no_vendor_and_no_agreement,
+               test_the_identity_scan_finds_a_name_joined_by_underscores,
                test_a_built_copy_unzips_on_windows,
                test_both_endpoints_refuse_a_fetch_path_they_cannot_take,
                # v1.33.1 — the two ways a prompt went unrecorded

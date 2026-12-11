@@ -12,7 +12,12 @@ It must define a top-level MANIFEST dictionary of literals:
         "description": "Exports every publication structure to a spreadsheet.",
         "version":     "1.0",
         "requires":    ["selenium", "openpyxl"],  # pip package names
+        "tools":       ["java", "verapdf"],      # optional programs
     }
+
+"tools" (shell 1.14.0) names programs that are not pip packages, from
+the DC-TOOLS block's TOOL_NAMES; a module that names any carries that
+block verbatim. Both keys are optional.
 
 and accept two command-line arguments when launched:
 
@@ -94,7 +99,8 @@ def scan_modules() -> list:
             continue
         entry = {
             "file": path.name, "id": path.stem, "name": path.stem,
-            "description": "", "version": "", "requires": [], "error": "",
+            "description": "", "version": "", "requires": [],
+            "tools": [], "error": "",
         }
         try:
             manifest = _parse_manifest(path)
@@ -109,6 +115,7 @@ def scan_modules() -> list:
                 "description": str(manifest["description"]),
                 "version": str(manifest.get("version", "")),
                 "requires": [str(r) for r in manifest.get("requires", [])],
+                "tools": [str(t) for t in manifest.get("tools", [])],
             })
         except (SyntaxError, ValueError, OSError) as exc:
             entry["error"] = str(exc)

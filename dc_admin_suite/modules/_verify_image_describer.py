@@ -335,19 +335,40 @@ class PromptMigration(unittest.TestCase):
             "default": "Archival"}), encoding="utf-8")
 
     def test_untouched_v12_profile_is_upgraded_and_saved(self):
+        """1.16.0: an unmodified Archival (v1.2 text) becomes Historical
+        Texts, the default follows it, and the file is saved."""
         self._write(M.ARCHIVAL_PROMPT_V12)
         cfg = M.load_profiles()
-        self.assertEqual(cfg["profiles"][0]["prompt"], M.ARCHIVAL_PROMPT)
+        self.assertEqual([(p["name"], p["prompt"]) for p in cfg["profiles"]],
+                         [("Historical Texts", M.HISTORICAL_TEXTS_PROMPT)])
+        self.assertEqual(cfg["default"], "Historical Texts")
         self.assertEqual(M.take_prompt_notice(), "")
         on_disk = json.loads(M.PROFILE_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(on_disk["profiles"][0]["prompt"], M.ARCHIVAL_PROMPT)
+        self.assertEqual(on_disk["profiles"][0]["name"], "Historical Texts")
+        self.assertEqual(on_disk["default"], "Historical Texts")
+
+    def test_untouched_v13_profile_is_upgraded_too(self):
+        self._write(M.ARCHIVAL_PROMPT)
+        cfg = M.load_profiles()
+        self.assertEqual(cfg["profiles"][0]["prompt"],
+                         M.HISTORICAL_TEXTS_PROMPT)
+        self.assertEqual(cfg["profiles"][0]["description"],
+                         M.HISTORICAL_TEXTS_DESCRIPTION)
+        self.assertEqual(M.take_prompt_notice(), "")
 
     def test_one_character_of_difference_is_left_alone(self):
         edited = M.ARCHIVAL_PROMPT_V12 + "!"
         self._write(edited)
         cfg = M.load_profiles()
         self.assertEqual(cfg["profiles"][0]["prompt"], edited)
+        self.assertEqual(cfg["profiles"][0]["name"], "Archival")
+        # 1.16.0: the factory profile is added beside the edited one.
+        self.assertEqual([p["name"] for p in cfg["profiles"]],
+                         ["Archival", "Historical Texts"])
+        self.assertEqual(cfg["default"], "Archival")
         self.assertEqual(M.take_prompt_notice(), M.STALE_PROMPT_NOTICE)
+        on_disk = json.loads(M.PROFILE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(len(on_disk["profiles"]), 2)
 
     def test_whitespace_only_difference_is_left_alone(self):
         edited = M.ARCHIVAL_PROMPT_V12.replace("\n\n--- NOTES ---",
@@ -359,9 +380,62 @@ class PromptMigration(unittest.TestCase):
         self.assertEqual(M.take_prompt_notice(), M.STALE_PROMPT_NOTICE)
 
     def test_an_already_current_profile_says_nothing(self):
-        self._write(M.ARCHIVAL_PROMPT)
-        M.load_profiles()
+        M.PROFILE_PATH.write_text(json.dumps({
+            "profiles": [dict(M.FACTORY_PROFILES[0])],
+            "default": "Historical Texts"}), encoding="utf-8")
+        before = M.PROFILE_PATH.read_text(encoding="utf-8")
+        cfg = M.load_profiles()
         self.assertEqual(M.take_prompt_notice(), "")
+        self.assertEqual(M.PROFILE_PATH.read_text(encoding="utf-8"), before)
+        self.assertEqual(cfg["profiles"][0]["name"], "Historical Texts")
+
+    def test_the_default_follows_it_not_the_first_profile(self):
+        M.PROFILE_PATH.write_text(json.dumps({
+            "profiles": [{"name": "Mine", "description": "",
+                          "prompt": "x" * 50 + " --- ALT TEXT ---",
+                          "max_alt_chars": 125},
+                         {"name": "Archival", "description": "d",
+                          "prompt": M.ARCHIVAL_PROMPT_V12,
+                          "max_alt_chars": 125}],
+            "default": "Archival"}), encoding="utf-8")
+        cfg = M.load_profiles()
+        self.assertEqual([p["name"] for p in cfg["profiles"]],
+                         ["Mine", "Historical Texts"])
+        self.assertEqual(cfg["default"], "Historical Texts")
+
+    def test_a_second_launch_says_nothing(self):
+        """The edited Archival is reported once, on the pass that adds
+        Historical Texts; the next launch neither rewrites nor notices."""
+        self._write(M.ARCHIVAL_PROMPT + "!")
+        M.load_profiles()
+        self.assertEqual(M.take_prompt_notice(), M.STALE_PROMPT_NOTICE)
+        before = M.PROFILE_PATH.read_text(encoding="utf-8")
+        said = []
+        real = M.log
+        M.log = lambda m, *a: said.append(str(m))
+        try:
+            cfg = M.load_profiles()
+        finally:
+            M.log = real
+        self.assertEqual(M.take_prompt_notice(), "")
+        self.assertEqual(said, [])
+        self.assertEqual(M.PROFILE_PATH.read_text(encoding="utf-8"), before)
+        self.assertEqual([p["name"] for p in cfg["profiles"]],
+                         ["Archival", "Historical Texts"])
+
+    def test_an_archival_beside_historical_texts_goes(self):
+        M.PROFILE_PATH.write_text(json.dumps({
+            "profiles": [{"name": "Archival", "description": "d",
+                          "prompt": M.ARCHIVAL_PROMPT, "max_alt_chars": 125},
+                         dict(M.FACTORY_PROFILES[0]),
+                         {"name": "Mine", "description": "",
+                          "prompt": "x" * 50 + " --- ALT TEXT ---",
+                          "max_alt_chars": 125}],
+            "default": "Mine"}), encoding="utf-8")
+        cfg = M.load_profiles()
+        self.assertEqual([p["name"] for p in cfg["profiles"]],
+                         ["Historical Texts", "Mine"])
+        self.assertEqual(cfg["default"], "Mine")
 
     def test_the_notice_is_handed_over_once(self):
         self._write(M.ARCHIVAL_PROMPT_V12 + "!")
@@ -539,7 +613,7 @@ class ValidateStart(unittest.TestCase):
         self.tools = {"openpyxl": True, "pymupdf": True}
         self.ai = {"endpoints": [ep("gemini", name="G")], "default": "G"}
         self.profiles = {"profiles": [dict(M.FACTORY_PROFILES[0])],
-                         "default": "Archival"}
+                         "default": M.FACTORY_PROFILES[0]["name"]}
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -547,7 +621,7 @@ class ValidateStart(unittest.TestCase):
     def req(self, **kw):
         base = {"paths": [str(self.img)], "dest": "beside",
                 "out_dir": str(self.tmp), "endpoint": "G",
-                "profile": "Archival"}
+                "profile": M.FACTORY_PROFILES[0]["name"]}
         base.update(kw)
         return base
 
@@ -657,7 +731,7 @@ class ThinkingTokens(unittest.TestCase):
             "thoughtsTokenCount": 1800})
         self.assertEqual(usage["out"], 3980)     # 2,180 + 1,800
         self.assertEqual(usage["think"], 1800)
-        # the arithmetic behind gallery157_1008: visible text well under the
+        # the arithmetic behind a real page seen in a run: visible text well under the
         # ceiling, total output all but touching it
         self.assertLess(2180, 4000)
         self.assertGreater(usage["out"], 3900)
@@ -1048,6 +1122,7 @@ function showOk(m){ said.push('ok:'+m); } function showErr(m){ said.push('err:'+
 function clearErr(){} function closeModal(){ said.push('closed'); }
 function confirm(){ return true; }
 let profIndex=-1, lastFocus=null;
+let profEdited=new Set(), profLoaded={version:'',prompt_sha:''};
 const LONG = 'Describe the image. --- ALT TEXT --- then the alt text, briefly.';
 let profCfg = {profiles:[
   {name:'Archival', description:'full', prompt:LONG, max_alt_chars:125},
@@ -1515,59 +1590,77 @@ class ServedModelInTheRun(unittest.TestCase):
 
     def test_the_served_model_is_appended_after_the_link_column(self):
         """By name: 1.13.0 / 1.11.0 appended columns after it, so it is no
-        longer the last one in either report; the AI Gate column follows it
-        in both (the OCR toolkit appends Detector Findings after that)."""
+        longer the last one in either report. The AI Gate column went with
+        the gate (OCR toolkit 1.16.0, describer 1.13.0); the describer's
+        Record URL link moved from column 27 to 26."""
         for mod in (M, OCR):
             self.assertGreater(mod.REPORT_HEADERS.index("Served Model"),
                                mod.REPORT_LINK_COLS[0] - 1, mod.__name__)
-            served = mod.REPORT_HEADERS.index("Served Model")
-            self.assertIn("AI Gate", mod.REPORT_HEADERS[served + 1:],
-                          mod.__name__)
+            self.assertNotIn("AI Gate", mod.REPORT_HEADERS, mod.__name__)
             self.assertEqual(len(mod.REPORT_WIDTHS),
                              len(mod.REPORT_HEADERS), mod.__name__)
+        self.assertEqual([M.REPORT_HEADERS[c - 1]
+                          for c in M.REPORT_LINK_COLS],
+                         ["Admin Record URL", "Record URL"])
 
 
 
-class AIGate(unittest.TestCase):
-    """The gate the OCR toolkit shares (its copy is held to this one there):
-    an image goes to the endpoint only when the downloader's report marks it
-    public, unless the run's override is on."""
+class NoAIGate(unittest.TestCase):
+    """1.13.0 (with the OCR toolkit's 1.16.0): the AI gate is gone. An
+    image the downloader marks hidden or restricted is described like any
+    other, in a run and in Preview; the report and summary say nothing of a
+    gate."""
 
-    HIDDEN = {"record": True, "visibility": "hidden", "access": "open"}
+    HIDDEN = {"record": True, "visibility": "hidden", "access": "restricted"}
+    PROFILE = {"name": "P", "prompt": "p", "max_alt_chars": 125}
 
     def _entry(self, tmp, meta=None):
         img = os.path.join(tmp, "a.jpg")
         Path(img).write_bytes(b"x")
         return M._entry(img, "a.jpg", meta)
 
-    def test_a_hidden_image_is_skipped_without_a_request(self):
+    def _describing(self):
+        """describe_one replaced: every image it is given is recorded and
+        described."""
+        asked = []
+        real = M.describe_one
+
+        def fake(entry, *a, **k):
+            asked.append(entry["name"])
+            sections = {"ALT TEXT": "A drafted description.",
+                        "NOTES": "Uncertain: None."}
+            return ("ALT TEXT\nA drafted description.\n", sections, [], 0,
+                    "", {"in": 1, "out": 1}, {"url": "", "status": ""})
+        M.describe_one = fake
+        self.addCleanup(setattr, M, "describe_one", real)
+        return asked
+
+    def test_a_hidden_restricted_image_is_described(self):
+        asked = self._describing()
         tmp = tempfile.mkdtemp()
-        calls = []
-        real = (M.urllib.request.urlopen, M.log)
-        M.urllib.request.urlopen = lambda *a, **k: calls.append(1)
+        self.addCleanup(shutil.rmtree, tmp, True)
+        real = M.log
         M.log = lambda *a, **k: None
         try:
             cfg = {"dest": "beside", "skip": False, "have_pymupdf": False,
                    "max_dim": 2000, "retries": 0, "max_tokens": 300}
             row = M.process_one(self._entry(tmp, dict(self.HIDDEN)), 1, cfg,
-                                ep("gemini"), {"name": "P", "prompt": "p",
-                                               "max_alt_chars": 125})
+                                ep("gemini"), self.PROFILE)
         finally:
-            M.urllib.request.urlopen, M.log = real
-            shutil.rmtree(tmp, ignore_errors=True)
-        self.assertEqual(calls, [])
-        self.assertEqual(row["status"], "Skipped (hidden — not sent)")
-        self.assertEqual(M._row_values(row)[M.REPORT_HEADERS.index(
-            "AI Gate")], "hidden — not sent")
+            M.log = real
+        self.assertEqual(asked, ["a.jpg"])
+        self.assertEqual(row["status"], "Described")
+        self.assertNotIn("gate", row)
 
-    def test_the_worker_says_how_many_were_held_back(self):
+    def test_the_worker_counts_no_held_back_images(self):
+        self._describing()
         tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
         written = {}
-        real = (M.write_report, M.log, M.urllib.request.urlopen)
+        real = (M.write_report, M.log)
         M.write_report = (lambda path, rows, pairs, rgb:
                           written.update(rows=rows, pairs=dict(pairs)))
         M.log = lambda *a, **k: None
-        M.urllib.request.urlopen = lambda *a, **k: None
         try:
             cfg = {"entries": [self._entry(tmp, dict(self.HIDDEN))],
                    "dest": "beside", "concurrency": 1, "delay": 0,
@@ -1576,69 +1669,27 @@ class AIGate(unittest.TestCase):
                    "skip": False, "endpoint": "G", "profile": "P",
                    "have_pymupdf": False}
             M.describe_worker({"branding": {}}, cfg, ep("gemini"),
-                              {"name": "P", "prompt": "p",
-                               "max_alt_chars": 125})
+                              self.PROFILE)
             with M.LOCK:
                 summary = M.STATE.get("summary", "")
         finally:
-            M.write_report, M.log, M.urllib.request.urlopen = real
-            shutil.rmtree(tmp, ignore_errors=True)
-        self.assertEqual(written["pairs"]["Images the gate held back"], 1)
-        self.assertIn("public images only", written["pairs"]["AI gate"])
-        self.assertIn("1 not sent (hidden or restricted)", summary)
-        self.assertNotIn("skipped", summary)
+            M.write_report, M.log = real
+        self.assertEqual([k for k in written["pairs"]
+                          if "gate" in k.lower() or "held back" in k.lower()],
+                         [])
+        self.assertNotIn("AI Gate", M.REPORT_HEADERS)
+        self.assertTrue(summary.startswith("1 described"), summary)
+        self.assertNotIn("not sent", summary)
 
-    def test_an_image_it_would_skip_anyway_is_not_held_back(self):
-        tmp = tempfile.mkdtemp()
-        calls, said = [], []
-        real = (M.urllib.request.urlopen, M.log)
-        M.urllib.request.urlopen = lambda *a, **k: calls.append(1)
-        M.log = lambda m, *a, **k: said.append(str(m))
-        try:
-            img = os.path.join(tmp, "a.jpg")
-            Path(img).write_bytes(b"x")
-            Path(M.sidecar_for(img)).write_text("done", encoding="utf-8")
-            cfg = {"dest": "beside", "skip": True, "have_pymupdf": False,
-                   "max_dim": 2000, "retries": 0, "max_tokens": 300}
-            row = M.process_one(M._entry(img, "a.jpg", dict(self.HIDDEN)),
-                                1, cfg, ep("gemini"),
-                                {"name": "P", "prompt": "p",
-                                 "max_alt_chars": 125})
-        finally:
-            M.urllib.request.urlopen, M.log = real
-            shutil.rmtree(tmp, ignore_errors=True)
-        self.assertEqual(calls, [])
-        self.assertEqual(row["status"], "Skipped (sidecar exists)")
-        self.assertEqual(row["gate"], "")
-        self.assertEqual(said, [])
-
-    def test_a_held_back_image_is_logged_once_plainly(self):
-        tmp = tempfile.mkdtemp()
-        said = []
-        real = (M.urllib.request.urlopen, M.log)
-        M.urllib.request.urlopen = lambda *a, **k: None
-        M.log = lambda m, *a, **k: said.append(str(m))
-        try:
-            cfg = {"dest": "beside", "skip": False, "have_pymupdf": False,
-                   "max_dim": 2000, "retries": 0, "max_tokens": 300}
-            M.process_one(self._entry(tmp, dict(self.HIDDEN)), 1, cfg,
-                          ep("gemini"), {"name": "P", "prompt": "p",
-                                         "max_alt_chars": 125})
-        finally:
-            M.urllib.request.urlopen, M.log = real
-            shutil.rmtree(tmp, ignore_errors=True)
-        self.assertEqual(said, ["    AI gate: hidden — not sent"])
-
-    def test_preview_refuses_an_image_the_gate_holds_back(self):
+    def test_preview_describes_a_hidden_image(self):
         import threading
         import urllib.request as ur
         from http.server import ThreadingHTTPServer
+        asked = self._describing()
         tmp = tempfile.mkdtemp()
         entry = self._entry(tmp, dict(self.HIDDEN))
         target = ep("gemini", name="G")
-        calls = []
-        saved = (M.load_ai_config, M.urllib.request.urlopen, M.MODEL,
-                 M.load_profiles)
+        saved = (M.load_ai_config, M.MODEL, M.load_profiles)
         M.load_ai_config = lambda: {"endpoints": [target], "default": "G"}
         M.load_profiles = lambda: {"profiles": [
             {"name": "P", "prompt": "p", "max_alt_chars": 125,
@@ -1651,7 +1702,6 @@ class AIGate(unittest.TestCase):
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         opener = ur.build_opener(ur.ProxyHandler({}))
-        M.urllib.request.urlopen = lambda *a, **k: calls.append(1)
         try:
             body = {"paths": [entry["path"]], "dest": "beside",
                     "out_dir": tmp, "endpoint": "G", "profile": "P",
@@ -1670,19 +1720,17 @@ class AIGate(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
-            (M.load_ai_config, M.urllib.request.urlopen, M.MODEL,
-             M.load_profiles) = saved
+            (M.load_ai_config, M.MODEL, M.load_profiles) = saved
             shutil.rmtree(tmp, ignore_errors=True)
-        self.assertEqual(calls, [])
-        self.assertIn("The AI gate holds a.jpg back (hidden — not sent)",
-                      out.get("error", ""))
+        self.assertEqual(asked, ["a.jpg"])
+        self.assertNotIn("gate", (out.get("error") or "").lower())
 
-    def test_the_page_sends_and_keeps_the_override(self):
+    def test_the_page_has_no_override(self):
         """SOURCE check, said so: the body is built in runBody()."""
         page = M.build_page({"branding": {}}).decode("utf-8")
-        self.assertIn('id="aioverride"', page)
-        self.assertIn("ai_override:$('aioverride').checked", page)
-        self.assertIn("aioverride", M.FORM_FIELDS)
+        for token in ("aioverride", "ai_override", "gatehint", "AI Gate"):
+            self.assertNotIn(token, page)
+        self.assertNotIn("aioverride", M.FORM_FIELDS)
 
 class ServedModelInTheEndpointTests(unittest.TestCase):
     """The three Test buttons: the shell's Settings page and each AI
@@ -1938,6 +1986,923 @@ class RecordWorkbook112(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             M.load_record_workbook(self.path)
         self.assertIn("no row", str(cm.exception))
+
+
+class RecordRules1125(unittest.TestCase):
+    """1.12.5: a date read out of a creator's name, a creator written as
+    the image's maker, and a label in the record's title that may be quoted
+    once, attributed."""
+    TITLE = "Label--Example St., Between First & Second"
+    REC = {"url": "", "fields": [
+        ("Record title", TITLE),
+        ("Creator (record)", "The Example Class 1910-11"),
+        ("Keywords", "Book 9, Page 99, Image no. 09")], "state": ""}
+
+    def test_the_prompt_carries_the_rules(self):
+        p = M.RECORD_CHECK_PROMPT
+        self.assertNotIn("__DATELABELS__", p)
+        for label in M.RECORD_DATE_LABELS:
+            self.assertIn(label, p)
+        self.assertIn("a group or class named for a year is a name", p)
+        self.assertIn("say only that the record lists them as creator", p)
+        self.assertIn("The record's title reads", p)
+        self.assertIn("Never put the record's label in the ALT TEXT", p)
+
+    def test_every_date_label_is_a_record_field_label(self):
+        labels = {label for _col, label in M.RECORD_FIELDS}
+        for label in M.RECORD_DATE_LABELS:
+            self.assertIn(label, labels)
+
+    def test_a_year_from_a_name_is_reported(self):
+        first = {"ALT TEXT": "Two children.", "DESCRIPTION": "Two children."}
+        merged = dict(first, DESCRIPTION="Two children in a yard "
+                      "(identified in the record, dating to 1910\u20131911).")
+        self.assertEqual(M.record_year_not_dated(first, merged, "", self.REC),
+                         ["1910", "1911"])
+        self.assertEqual(M.record_year_not_dated(
+            first, dict(first), "It dates the photograph to 1910.",
+            self.REC), ["1910"])
+
+    def test_a_name_repeated_as_written_gives_no_year(self):
+        first = {"ALT TEXT": "Two children.", "DESCRIPTION": "Two children."}
+        said = "The record lists The Example Class 1910-11 as creator."
+        self.assertEqual(M.record_year_not_dated(first, dict(first), said,
+                                                 self.REC), [])
+        said += " It dates the image to 1910-11."
+        self.assertEqual(M.record_year_not_dated(first, dict(first), said,
+                                                 self.REC), ["1910", "1911"])
+
+    def test_a_year_the_record_dates_or_the_image_shows_is_not(self):
+        rec = {"url": "", "fields": [("Date range (record)", "1910-11")],
+               "state": ""}
+        first = {"ALT TEXT": "A house.", "DESCRIPTION": "A house.",
+                 "TRANSCRIPTION": "[Caption]\nBuilt 1938"}
+        merged = dict(first, DESCRIPTION="A house built in 1938, dated in "
+                      "the record 1910\u20131911.")
+        self.assertEqual(M.record_year_not_dated(first, merged, "", rec), [])
+        quoted = dict(first, DESCRIPTION='The record\'s title reads '
+                      '"Example House, Moved 1952".')
+        self.assertEqual(M.record_year_not_dated(first, quoted, "", rec), [])
+        self.assertEqual(M.record_year_not_dated(first, merged, "", None), [])
+        self.assertEqual(M.years_in("1910-11 and 1802/03"),
+                         {"1910", "1911", "1802", "1803"})
+
+    def test_the_merge_reports_a_year_from_a_name(self):
+        first = {"ALT TEXT": "Two children.", "NOTES": "Uncertain: None."}
+        raw = ("--- ALT TEXT ---\nTwo children.\n--- DESCRIPTION ---\nTwo "
+               "children, dating to 1910.\n--- AGREEMENT ---\nVerdict: "
+               "agrees\nIt agrees.\n")
+        _m, _v, _s, notes = M.merge_record_reply(first, raw, self.REC)
+        self.assertTrue(any("gives a year" in n and "1910" in n
+                            for n in notes))
+        clean = raw.replace(", dating to 1910", "")
+        _m, _v, _s, notes = M.merge_record_reply(first, clean, self.REC)
+        self.assertFalse(any("gives a year" in n for n in notes))
+
+    def test_the_title_quoted_once_and_attributed_is_allowed(self):
+        sec = {"ALT TEXT": "A board house.",
+               "DESCRIPTION": 'A board house. The record\u2019s title reads '
+                              '"' + self.TITLE + '".'}
+        self.assertEqual(M.quoted_record_wording(sec, self.REC), [])
+        sec["DESCRIPTION"] = sec["DESCRIPTION"].replace("\u2019", "'")
+        self.assertEqual(M.quoted_record_wording(sec, self.REC), [])
+
+    def test_the_title_anywhere_else_is_still_reported(self):
+        q = '"' + self.TITLE + '"'
+        want = [M._plain(self.TITLE)]
+        alt = {"ALT TEXT": "The record's title reads " + q + ".",
+               "DESCRIPTION": "A house."}
+        self.assertEqual(M.quoted_record_wording(alt, self.REC), want)
+        unnamed = {"DESCRIPTION": "Identified in the record as " + q + "."}
+        self.assertEqual(M.quoted_record_wording(unnamed, self.REC), want)
+        part = {"DESCRIPTION": 'The record\'s title reads "Label--Example '
+                               'St., Between First".'}
+        self.assertEqual(M.quoted_record_wording(part, self.REC),
+                         ["label example st between first"])
+        twice = {"DESCRIPTION": "The record's title reads " + q + ". The "
+                                "record's title reads " + q + "."}
+        self.assertEqual(M.quoted_record_wording(twice, self.REC), want)
+        earlier = {"DESCRIPTION": "The record's title is long. A house "
+                                  "called " + q + "."}
+        self.assertEqual(M.quoted_record_wording(earlier, self.REC), want)
+
+
+class KeptSpellings(unittest.TestCase):
+    """1.14.2: once the image's spelling is put back, the Uncertain line,
+    the Agreement and the verdict no longer say the record settled it."""
+    TITLE = "Label--Example St., Between First & Second"
+    REC = {"url": "", "fields": [("Record title", TITLE)], "state": ""}
+    TRANS = "[Caption below photograph]\nLabel- Example St., between First + Secnd"
+    FIRST = {"ALT TEXT": 'A house, "Label- Example St., between First + '
+                         'Secnd".', "TRANSCRIPTION": TRANS,
+             "NOTES": "Uncertain: the last word."}
+
+    def reply(self, uncertain="None; the record's title settled Second.",
+              verdict="settled"):
+        return ('--- ALT TEXT ---\nA house, "Label- Example St., between '
+                'First + Second".\n--- NOTES ---\nObject type: photograph\n'
+                'Uncertain: ' + uncertain + '\n--- AGREEMENT ---\nVerdict: '
+                + verdict + '\nThe title settles Second.\n')
+
+    def test_a_settled_word_kept_as_the_image_spells_it(self):
+        merged, verdict, said, notes = M.merge_record_reply(
+            self.FIRST, self.reply(), self.REC)
+        self.assertEqual(merged["ALT TEXT"], 'A house, "Label- Example St., '
+                         'between First + Secnd [sic]".')
+        self.assertIn('Uncertain: The image reads "Secnd" where the record '
+                      'check quoted "Second"; the image\'s spelling is '
+                      'quoted.', merged["NOTES"])
+        self.assertNotIn("settled", merged["NOTES"])
+        self.assertIn("Object type: photograph", merged["NOTES"])
+        self.assertEqual(verdict, "conflict")
+        self.assertTrue(said.startswith("The image's spelling was kept where "
+                                        'the record check quoted it '
+                                        'otherwise: "Secnd" (the record '
+                                        'check quoted "Second").'), said)
+        self.assertTrue(said.endswith("The title settles Second."), said)
+        self.assertIn("verdict conflict", " ".join(notes))
+
+    def test_other_doubts_are_kept(self):
+        merged, verdict, _s, _n = M.merge_record_reply(
+            self.FIRST, self.reply("the first word.", "partly"), self.REC)
+        self.assertIn('Uncertain: the first word; the image reads "Secnd"',
+                      merged["NOTES"])
+        self.assertEqual(verdict, "partly")
+
+    def test_a_record_that_does_not_spell_it_is_not_a_conflict(self):
+        other = {"url": "", "fields": [("Record title", "Another title")],
+                 "state": ""}
+        _m, verdict, said, _n = M.merge_record_reply(
+            self.FIRST, self.reply(), other)
+        self.assertEqual(verdict, "settled")
+        self.assertTrue(said.startswith("The image's spelling was kept"))
+
+    def test_nothing_restored_leaves_all_as_it_was(self):
+        good = self.reply().replace("First + Second", "First + Secnd [sic]")
+        merged, verdict, said, _n = M.merge_record_reply(
+            self.FIRST, good, self.REC)
+        self.assertIn("Uncertain: None; the record's title settled Second.",
+                      merged["NOTES"])
+        self.assertEqual((verdict, said), ("settled",
+                                           "The title settles Second."))
+
+    def test_the_helpers(self):
+        self.assertEqual(M._cased("hartwell", 'x "Hartwell" y'),
+                         "Hartwell")
+        self.assertEqual(M.kept_spellings(
+            ["sts -> st"], {"ALT TEXT": '"37th and Harmon Sts"'},
+            {"TRANSCRIPTION": "37th and Harmon St"}), [("Sts", "St")])
+        self.assertEqual(M.note_kept_spellings({"NOTES": "Process: print"},
+                                               [("Sts", "St")])["NOTES"],
+                         'Process: print\nUncertain: The image reads "St" '
+                         'where the record check quoted "Sts"; the image\'s '
+                         'spelling is quoted.')
+        self.assertTrue(M.record_spells(self.REC, ["SECOND"]))
+        self.assertFalse(M.record_spells(self.REC, ["Secon"]))
+
+
+class RecordRules1126(unittest.TestCase):
+    """1.12.6: the image's text quoted letter for letter, never in the
+    record's spelling; the record's labeled title quoted every time."""
+    TITLE = "Label--Example St., Between First & Second"
+    REC = {"url": "", "fields": [("Record title", TITLE)], "state": ""}
+    TRANS = ("[Caption below photograph]\nLabel- Example St., between\n"
+             "First + Secnd [?]")
+
+    def test_the_prompt_carries_the_rules(self):
+        p = M.RECORD_CHECK_PROMPT
+        self.assertIn("letter for letter", p)
+        self.assertIn("give the record's spelling in the AGREEMENT", p)
+        self.assertIn("the DESCRIPTION quotes the whole", p)
+        self.assertNotIn("may quote the whole", p)
+
+    def test_a_respelled_caption_is_reported(self):
+        sec = {"TRANSCRIPTION": self.TRANS,
+               "ALT TEXT": 'A house, "Label- Example St., between First + '
+                           'Second".'}
+        self.assertEqual(M.respelled_quotes(sec),
+                         [("label example st between first second",
+                           "secnd -> second")])
+
+    def test_the_caption_as_written_is_not(self):
+        sec = {"TRANSCRIPTION": self.TRANS,
+               "ALT TEXT": 'A house, "Label- Example St., between First + '
+                           'Secnd".',
+               "DESCRIPTION": 'A house. The record\'s title reads "'
+                              + self.TITLE + '".'}
+        self.assertEqual(M.respelled_quotes(sec), [])
+
+    def test_the_title_unnamed_in_the_description_is_reported(self):
+        sec = {"TRANSCRIPTION": self.TRANS,
+               "DESCRIPTION": 'A house captioned "' + self.TITLE + '".'}
+        self.assertEqual(len(M.respelled_quotes(sec)), 1)
+
+    def test_short_or_different_quotes_are_not(self):
+        sec = {"TRANSCRIPTION": self.TRANS,
+               "ALT TEXT": 'A house, "First + Second", "Label- Other Rd., '
+                           'near Third + Fourth".'}
+        self.assertEqual(M.respelled_quotes(sec), [])
+        self.assertEqual(M.respelled_quotes({"ALT TEXT": '"a b c"'}), [])
+
+    def test_the_merge_names_it_once(self):
+        first = {"ALT TEXT": 'A house, "Label- Example St., between First '
+                             '+ Secnd".', "TRANSCRIPTION": self.TRANS,
+                 "NOTES": "Uncertain: last word"}
+        raw = ('--- ALT TEXT ---\nA house, "Label- Example St., between '
+               'First + Second".\n--- NOTES ---\nUncertain: last word\n'
+               '--- AGREEMENT ---\nVerdict: no help\nIt helps.\n')
+        merged, _v, _s, notes = M.merge_record_reply(first, raw, self.REC)
+        # 1.14.1: restored, not only reported; the draft doubted the word
+        # ([?] in the transcription), so no [sic].
+        self.assertIn("the image's spelling was restored (second -> secnd)",
+                      " ".join(notes))
+        self.assertFalse(any("changes its spelling (" in n for n in notes),
+                         notes)
+        self.assertFalse(any("quotes the record" in n for n in notes), notes)
+        self.assertEqual(merged["ALT TEXT"], 'A house, "Label- Example St., '
+                         'between First + Secnd".')
+
+
+
+class RecordSic114(unittest.TestCase):
+    """1.14.0: the image's spelling kept, with [sic] after a word the
+    record spells differently; the checks read past the mark."""
+    TRANS = ("[Caption below photograph]\nLabel- Example St., between\n"
+             "First + Secnd")
+    REC = {"url": "", "fields": [("Record title",
+                                  "Label Example St between First Second")],
+           "state": ""}
+
+    def test_the_prompt_carries_the_rule(self):
+        p = M.RECORD_CHECK_PROMPT
+        self.assertIn("write [sic] right after that word", p)
+        self.assertIn("neither marks it [?] nor names it as uncertain", p)
+        self.assertIn("give the record's spelling in the AGREEMENT", p)
+        self.assertNotIn("AGREEMENT instead", p)
+
+    def test_without_sic(self):
+        self.assertEqual(M._without_sic("First + Secnd [sic] St."),
+                         "First + Secnd St.")
+        self.assertEqual(M._without_sic("Secnd [SIC]"), "Secnd")
+        self.assertEqual(M._without_sic(None), "")
+
+    def test_a_caption_as_written_with_sic_is_not_respelled(self):
+        sec = {"TRANSCRIPTION": self.TRANS,
+               "ALT TEXT": 'A house, "Label- Example St., between First + '
+                           'Secnd [sic]".'}
+        self.assertEqual(M.respelled_quotes(sec), [])
+        self.assertEqual(M.sic_not_in_image(sec), [])
+        # The caption runs on past the marked word, as real ones do: read
+        # as a word, the mark would shift the rest of the quotation.
+        sec = {"TRANSCRIPTION": self.TRANS + " Ave. North",
+               "ALT TEXT": 'A house, "Label- Example St., between First + '
+                           'Secnd [sic] Ave.".'}
+        self.assertEqual(M.respelled_quotes(sec), [])
+        self.assertEqual(M.sic_not_in_image(sec), [])
+
+    def test_the_record_spelling_with_sic_is_still_respelled(self):
+        sec = {"TRANSCRIPTION": self.TRANS,
+               "ALT TEXT": 'A house, "Label- Example St., between First + '
+                           'Second [sic]".'}
+        self.assertEqual(M.respelled_quotes(sec),
+                         [("label example st between first second",
+                           "secnd -> second")])
+        self.assertEqual(M.sic_not_in_image(sec), ["second"])
+
+    def test_sic_outside_a_quotation(self):
+        sec = {"TRANSCRIPTION": self.TRANS,
+               "DESCRIPTION": "The caption names Secnd [sic] and Second "
+                              "[sic] Street."}
+        self.assertEqual(M.sic_not_in_image(sec), ["second"])
+        self.assertEqual(M.sic_not_in_image(
+            {"ALT TEXT": "A house, Smyth [sic]."}), ["smyth"])
+
+    def test_record_wording_is_read_past_sic(self):
+        sec = {"TRANSCRIPTION": "",
+               "ALT TEXT": 'A house, "Label Example St between First '
+                           '[sic] Second".'}
+        self.assertEqual(M.quoted_record_wording(sec, self.REC),
+                         ["label example st between first second"])
+
+    def test_the_merge(self):
+        first = {"ALT TEXT": 'A house, "Label- Example St., between First '
+                             '+ Secnd".', "TRANSCRIPTION": self.TRANS,
+                 "NOTES": "Uncertain: None."}
+        good = ('--- ALT TEXT ---\nA house, "Label- Example St., between '
+                'First + Secnd [sic]".\n--- NOTES ---\nUncertain: None.\n'
+                '--- AGREEMENT ---\nVerdict: conflict\nThe record spells '
+                'it Second.\n')
+        _m, _v, _s, notes = M.merge_record_reply(first, good, self.REC)
+        self.assertFalse(any("spelling" in n or "[sic]" in n
+                             for n in notes), notes)
+        bad = good.replace("First + Secnd [sic]", "First + Second [sic]")
+        merged, _v, _s, notes = M.merge_record_reply(first, bad, self.REC)
+        # 1.14.1: the image's word put back before [sic] is judged, so the
+        # mark now follows the image's spelling, once.
+        self.assertEqual(merged["ALT TEXT"], 'A house, "Label- Example St., '
+                         'between First + Secnd [sic]".')
+        self.assertIn("the image's spelling was restored (second -> secnd)",
+                      " ".join(notes))
+        self.assertFalse(any("[sic] follows" in n for n in notes), notes)
+
+
+
+class RestoreSpelling1141(unittest.TestCase):
+    """1.14.1: a respelled quotation gets the transcription's words back."""
+    SURE = "[Caption below photograph]\nAda Street, between Main & Smyth Lane"
+    DOUBT = ("[Caption below photograph]\nAda Street, between Main & "
+             "Smyth [?] Lane")
+
+    def test_a_sure_word_is_restored_with_sic(self):
+        sec = {"TRANSCRIPTION": self.SURE,
+               "ALT TEXT": 'A house, "Ada Street, between Main & Smith '
+                           'Lane".'}
+        out, done = M.restore_image_spelling(sec)
+        self.assertEqual(out["ALT TEXT"], 'A house, "Ada Street, between '
+                         'Main & Smyth [sic] Lane".')
+        self.assertEqual(done, ["smith -> smyth"])
+        self.assertEqual(M.respelled_quotes(out), [])
+        self.assertEqual(M.sic_not_in_image(out), [])
+
+    def test_a_doubted_word_is_restored_without_sic(self):
+        sec = {"TRANSCRIPTION": self.DOUBT,
+               "DESCRIPTION": 'The caption reads "Ada Street, between Main '
+                              '& Smith Lane." More.'}
+        out, done = M.restore_image_spelling(sec)
+        self.assertEqual(out["DESCRIPTION"], 'The caption reads "Ada Street, '
+                         'between Main & Smyth Lane." More.')
+        self.assertEqual(done, ["smith -> smyth"])
+
+    def test_an_existing_sic_is_not_doubled(self):
+        sec = {"TRANSCRIPTION": self.SURE,
+               "ALT TEXT": 'A house, "Ada Street, between Main & Smith [sic] '
+                           'Lane".'}
+        out, _done = M.restore_image_spelling(sec)
+        self.assertEqual(out["ALT TEXT"], 'A house, "Ada Street, between '
+                         'Main & Smyth [sic] Lane".')
+
+    def test_what_is_left_alone(self):
+        title = "Ada Street, between Main & Smith Lane"
+        sec = {"TRANSCRIPTION": self.SURE,
+               "ALT TEXT": 'A house, "Ada Street, between Main & Smyth '
+                           'Lane", "Other Road, near North & South".',
+               "DESCRIPTION": 'A house. The record\'s title reads "' + title
+                              + '".'}
+        out, done = M.restore_image_spelling(sec)
+        self.assertEqual((out, done), (sec, []))
+        self.assertEqual(M.restore_image_spelling({"ALT TEXT": '"a b c d"'}),
+                         ({"ALT TEXT": '"a b c d"'}, []))
+
+    def test_two_words_in_one_quotation(self):
+        sec = {"TRANSCRIPTION": "[Sign]\nGrand Opening of the Colonel Hotle "
+                                "Barbr Shop Today",
+               "ALT TEXT": 'A sign, "Grand Opening of the Colonel Hotel '
+                           'Barber Shop Today".'}
+        out, done = M.restore_image_spelling(sec)
+        self.assertEqual(out["ALT TEXT"], 'A sign, "Grand Opening of the '
+                         'Colonel Hotle [sic] Barbr [sic] Shop Today".')
+        self.assertEqual(done, ["hotel -> hotle, barber -> barbr"])
+
+
+class Respelling1144(unittest.TestCase):
+    """1.14.4: a quotation is restored only where it is the image's text
+    with a word respelled — not where it reads past a bracketed note, a
+    word split across lines or spaced out, or another phrase of the image."""
+
+    def same(self, trans, quote):
+        sec = {"TRANSCRIPTION": trans, "ALT TEXT": 'A sign, "' + quote + '".'}
+        out, done = M.restore_image_spelling(sec)
+        self.assertEqual((out, done), (sec, []))
+        self.assertEqual(M.respelled_quotes(sec), [])
+        return sec
+
+    def test_a_bracketed_note_is_not_the_images_text(self):
+        self.same("[Text above entrance]\nGENERAL STORE\nOPEN SUNDAYS",
+                  "Entrances GENERAL STORE OPEN SUNDAYS")
+
+    def test_a_word_touching_a_note_is_never_respelled(self):
+        self.same("[Sign]\nFRESH BAKED BRE[faded] DAILY TREATS",
+                  "FRESH BAKED BREAD DAILY TREATS")
+        self.same("[Sign]\nFRESH BAKED [faded]READ DAILY TREATS",
+                  "FRESH BAKED BREAD DAILY TREATS")
+
+    def test_a_word_split_across_lines_reads_whole(self):
+        # "MIDNIG" is like "MIDNIGHT" (0.86): only reading the letters
+        # whole, the note between the words left out, keeps it as written.
+        self.same("[Sign]\nOPEN EVERY DAY [torn] UNTIL MIDNIG\nHT",
+                  "OPEN EVERY DAY UNTIL MIDNIGHT")
+
+    def test_letters_spaced_out_read_whole(self):
+        self.same("[Banner]\nF·R·E·S·H fish sold here daily",
+                  "FRESH fish sold here daily")
+
+    def test_another_phrase_of_the_image_is_not_a_respelling(self):
+        self.same("[Lettering]\nMary's & Tom's\nFRESH FISH CRAB HOUSE "
+                  "FRESH FISH", "Mary's & Tom's Crab House")
+
+    def test_a_respelling_beside_a_mark_is_still_restored(self):
+        sec = {"TRANSCRIPTION": "[Sign]\nGrand Opening of the Colonel "
+                                "Hotle [?] Barber Shop Today",
+               "ALT TEXT": 'A sign, "Grand Opening of the Colonel Hotel '
+                           'Barber Shop Today".'}
+        out, done = M.restore_image_spelling(sec)
+        self.assertEqual(out["ALT TEXT"], 'A sign, "Grand Opening of the '
+                         'Colonel Hotle Barber Shop Today".')
+        self.assertEqual(done, ["hotel -> hotle"])
+        self.assertEqual(M.respelled_quotes(sec),
+                         [("grand opening of the colonel hotel barber shop "
+                           "today", "hotle -> hotel")])
+        # A mark written against its word is still a mark, not a note.
+        sec["TRANSCRIPTION"] = sec["TRANSCRIPTION"].replace("Hotle [?]",
+                                                            "Hotle[?]")
+        out, done = M.restore_image_spelling(sec)
+        self.assertEqual(done, ["hotel -> hotle"])
+        self.assertIn('Colonel Hotle Barber', out["ALT TEXT"])
+
+    def test_the_two_functions_agree(self):
+        cases = [("[Note]\nAda Street, between Main & Smyth Lane",
+                  "Ada Street, between Main & Smith Lane"),
+                 ("[Text above entrance]\nGENERAL STORE\nOPEN SUNDAYS",
+                  "Entrances GENERAL STORE OPEN SUNDAYS"),
+                 ("[Sign]\nOPEN EVERY DAY UNTIL MID\nNIGHT",
+                  "OPEN EVERY DAY UNTIL MIDNIGHT")]
+        for trans, quote in cases:
+            sec = {"TRANSCRIPTION": trans,
+                   "ALT TEXT": 'A sign, "' + quote + '".'}
+            self.assertEqual(bool(M.restore_image_spelling(sec)[1]),
+                             bool(M.respelled_quotes(sec)), quote)
+
+
+class Fallback1150(unittest.TestCase):
+    """1.15.0: when the endpoint gives no usable answer for an image, the
+    whole image is described again on the fallback endpoint, at most
+    cfg["fallbacks"] times a run."""
+
+    REPLY = ("--- ALT TEXT ---\nA printed page with a title.\n"
+             "--- NOTES ---\nObject type: page\nUncertain: None.\n")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="dcid-fb-")
+        self.img = os.path.join(self.dir, "page.jpg")
+        Path(self.img).write_bytes(b"\xff\xd8 not decoded here")
+        self.entry = M._entry(self.img, "page.jpg", {})
+        self.gem = dict(ep("gemini"), name="G", model="g-model")
+        self.cla = dict(ep("anthropic"), name="C", model="c-model")
+        self.asked = []
+        real = (M.prepare_image, M.ai_generate_with_retry, M.log)
+        M.prepare_image = lambda p, d, h: (b"img", "image/jpeg", "")
+        M.log = lambda *a, **k: None
+
+        def generate(endpoint, *a, **k):
+            self.asked.append(endpoint["name"])
+            how = self.behave.get(endpoint["name"], "answer")
+            if how == "answer":
+                return self.REPLY, {"in": 10, "out": 20, "think": 5,
+                                    "cache_read": 0,
+                                    "model": endpoint["model"]}, 0
+            e = M.AIError(how)
+            e.usage = {"in": 7, "out": 3, "think": 0, "cache_read": 0,
+                       "model": endpoint["model"]}
+            e.retries = 1
+            raise e
+        M.ai_generate_with_retry = generate
+        self.addCleanup(self.restore, real)
+        self.behave = {}
+
+    def restore(self, real):
+        M.prepare_image, M.ai_generate_with_retry, M.log = real
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def cfg(self, fallback=True, cap=50):
+        return {"dest": "beside", "skip": False, "have_pymupdf": False,
+                "max_dim": 2000, "retries": 0, "max_tokens": 1000,
+                "fallback_ep": self.cla if fallback else None,
+                "fallbacks": cap, "fallbacks_used": 0}
+
+    def row(self, cfg):
+        return M.process_one(self.entry, 1, cfg, self.gem,
+                             {"name": "P", "prompt": "p",
+                              "max_alt_chars": 125})
+
+    def sidecar(self):
+        return Path(M.sidecar_for(self.img)).read_text(encoding="utf-8")
+
+    def test_a_provider_stop_goes_to_the_fallback(self):
+        self.behave = {"G": "The endpoint stopped generating early (the "
+                            "provider gave the reason 'recitation')"}
+        cfg = self.cfg()
+        row = self.row(cfg)
+        self.assertEqual(self.asked, ["G", "C"])
+        self.assertTrue(row["status"].startswith("Described (described by "
+                                                 "the fallback C after G:"),
+                        row["status"])
+        self.assertTrue(row["fallback"].startswith("C after G: "),
+                        row["fallback"])
+        self.assertIn("recitation", row["fallback"])
+        self.assertEqual(row["served"], "c-model")
+        self.assertEqual((row["in_tok"], row["out_tok"]), (17, 23))
+        self.assertEqual(row["retries"], 1)
+        side = self.sidecar()
+        self.assertIn("Endpoint:      C (anthropic)", side)
+        self.assertIn("Served by:     c-model", side)
+        self.assertIn("Fallback:      after G: ", side)
+        self.assertEqual(cfg["fallbacks_used"], 1)
+
+    def test_an_answer_is_never_sent_to_the_fallback(self):
+        cfg = self.cfg()
+        row = self.row(cfg)
+        self.assertEqual(self.asked, ["G"])
+        self.assertEqual((row["status"], row["fallback"]), ("Described", ""))
+        self.assertNotIn("Fallback:", self.sidecar())
+        self.assertEqual(cfg["fallbacks_used"], 0)
+
+    def test_without_a_fallback_the_row_fails_as_before(self):
+        self.behave = {"G": "HTTP 401: bad key"}
+        row = self.row(self.cfg(fallback=False))
+        self.assertEqual(self.asked, ["G"])
+        self.assertTrue(row["status"].startswith("Failed: HTTP 401"),
+                        row["status"])
+        self.assertEqual(row["fallback"], "")
+
+    def test_a_file_that_cannot_be_read_is_not_the_endpoints_fault(self):
+        def unreadable(*_a):
+            raise M.FileError("Could not read the image")
+        M.prepare_image = unreadable
+        cfg = self.cfg()
+        row = self.row(cfg)
+        self.assertEqual(self.asked, [])
+        self.assertTrue(row["status"].startswith("Failed: Could not read"))
+        self.assertEqual(cfg["fallbacks_used"], 0)
+
+    def test_both_failing_fails_the_row_with_both_reasons(self):
+        self.behave = {"G": "first stop", "C": "second stop"}
+        row = self.row(self.cfg())
+        self.assertEqual(self.asked, ["G", "C"])
+        self.assertIn("first stop", row["status"])
+        self.assertIn("second stop", row["status"])
+        self.assertTrue(row["fallback"].startswith("asked C after G: "),
+                        row["fallback"])
+        self.assertEqual((row["in_tok"], row["out_tok"]), (14, 6))
+        self.assertEqual(row["retries"], 2)
+
+    def test_the_cap_is_shared_by_the_run(self):
+        self.behave = {"G": "stop"}
+        cfg = self.cfg(cap=1)
+        first = self.row(cfg)
+        second = self.row(cfg)
+        self.assertTrue(first["fallback"].startswith("C after G: "))
+        self.assertTrue(second["status"].startswith("Failed: stop"),
+                        second["status"])
+        self.assertIn("cap of 1", second["fallback"])
+        self.assertEqual(self.asked, ["G", "C", "G"])
+        self.assertEqual(cfg["fallbacks_used"], 1)
+        zero = self.cfg(cap=0)
+        self.row(zero)
+        self.assertEqual(zero["fallbacks_used"], 0)
+
+    def test_a_failed_record_check_sends_the_image_to_the_fallback(self):
+        calls = []
+        real = M.describe_one
+
+        def fake(entry, endpoint, *a, **k):
+            calls.append((endpoint["name"], k.get("fallback", "")))
+            failed = endpoint["name"] == "G"
+            return ("text " + endpoint["name"], {"ALT TEXT": "x"},
+                    ["record check failed: stop"] if failed else [], 0, "",
+                    {"in": 1, "out": 1, "model": endpoint["model"]},
+                    {"url": "", "status": "failed: stop" if failed
+                     else "agrees"})
+        M.describe_one = fake
+        self.addCleanup(setattr, M, "describe_one", real)
+        out = M.describe_with_fallback(self.entry, self.cfg(), self.gem,
+                                       {"name": "P", "prompt": "p"})
+        self.assertEqual([c[0] for c in calls], ["G", "C"])
+        self.assertTrue(calls[1][1].startswith("after G: record check "
+                                               "failed: stop"), calls[1][1])
+        self.assertEqual(out[0], "text C")
+        self.assertEqual(out[7]["by"], "C")
+
+    def test_a_failed_fallback_keeps_the_first_reading(self):
+        real = M.describe_one
+
+        def fake(entry, endpoint, *a, **k):
+            if endpoint["name"] == "C":
+                raise M.AIError("second stop")
+            return ("text G", {"ALT TEXT": "x"}, [], 0, "",
+                    {"in": 1, "out": 1, "model": "g-model"},
+                    {"url": "", "status": "failed: stop"})
+        M.describe_one = fake
+        self.addCleanup(setattr, M, "describe_one", real)
+        out = M.describe_with_fallback(self.entry, self.cfg(), self.gem,
+                                       {"name": "P", "prompt": "p"})
+        self.assertEqual(out[0], "text G")
+        self.assertIn("fallback C failed too: second stop", out[2])
+        self.assertEqual(out[5]["model"], "g-model")
+        self.assertEqual(out[7]["by"], "")
+
+    def test_fallback_reason(self):
+        self.assertEqual(M.fallback_reason(M.AIError("x stop")), "x stop")
+        self.assertEqual(M.fallback_reason(None, {"status": "failed: y"}),
+                         "record check failed: y")
+        for status in ("agrees", "no help", "conflict", "", "no record",
+                       "not run (no doubts listed)"):
+            self.assertEqual(M.fallback_reason(None, {"status": status}), "")
+        self.assertEqual(M.fallback_reason(M.FileError("z")), "")
+
+    def test_parse_fallbacks(self):
+        self.assertEqual(M.parse_fallbacks(None), (50, ""))
+        self.assertEqual(M.parse_fallbacks("0"), (0, ""))
+        self.assertEqual(M.parse_fallbacks("1000"), (1000, ""))
+        for bad in ("", "-1", "1001", "two"):
+            cap, err = M.parse_fallbacks(bad)
+            self.assertIsNone(cap)
+            self.assertIn("Fallbacks per run", err)
+
+    def test_the_summary_and_the_served_note(self):
+        rows = [{"status": "Described", "served": "g-model", "fallback": ""},
+                {"status": "Described (x)", "served": "c-model",
+                 "fallback": "C after G: stop"},
+                {"status": "Failed: a; fallback C failed too: b",
+                 "served": "", "fallback": "asked C after G: a; C failed "
+                                           "too: b"}]
+        note = M.run_served_note(rows, self.gem, self.cla)
+        self.assertTrue(note.startswith("Answered by g-model."), note)
+        self.assertIn("Fallback (1 image(s)): Answered by c-model.", note)
+        cfg = self.cfg()
+        cfg["fallbacks_used"] = 2
+        line = M.fallback_summary(cfg, rows)
+        self.assertIn("C (anthropic) · model c-model · up to 50 per run", line)
+        self.assertIn("answered for 1 image(s); asked 2 time(s)", line)
+        self.assertEqual(M.fallback_summary(self.cfg(fallback=False), rows),
+                         "None")
+        self.assertEqual(M.REPORT_HEADERS[-2:], ["Fallback",
+                                                  "Translation Chars"])
+        self.assertEqual(len(M.REPORT_HEADERS), len(M.REPORT_WIDTHS))
+        row = dict.fromkeys(("order", "file", "folder", "ctx", "article",
+                             "title", "pixels", "size", "alt", "alt_chars",
+                             "over", "sections", "uncertain", "sidecar",
+                             "status", "retries", "time", "admin_url",
+                             "in_tok", "out_tok", "think_tok", "cache_tok",
+                             "tchars", "flags"), "")
+        row["fallback"] = "C after G: stop"
+        values = M._row_values(row)
+        self.assertEqual(len(values), len(M.REPORT_HEADERS))
+        self.assertEqual(values[-2], "C after G: stop")
+
+
+class FallbackStart1150(unittest.TestCase):
+    """1.15.0: Start and Preview refuse the same fallback settings."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.img = os.path.join(self.tmp, "a.jpg")
+        Path(self.img).write_bytes(b"x")
+        self.model = [M._entry(self.img, "a.jpg", {})]
+        self.ai = {"endpoints": [dict(ep("gemini"), name="G"),
+                                 dict(ep("anthropic"), name="C"),
+                                 dict(ep("anthropic"), name="K",
+                                      api_key="")],
+                   "default": "G", "fallback": "C"}
+        self.prof = {"profiles": [{"name": "P", "description": "",
+                                   "prompt": "x", "max_alt_chars": 125}],
+                     "default": "P"}
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def start(self, **extra):
+        req = {"paths": [self.img], "dest": "folder", "out_dir": self.tmp,
+               "endpoint": "G", "profile": "P"}
+        req.update(extra)
+        return M.validate_start(req, self.model,
+                                {"openpyxl": True, "pymupdf": True},
+                                self.ai, self.prof)
+
+    def test_choices(self):
+        msg, cfg, _ep, _p = self.start(fallback="C", fallbacks="7")
+        self.assertEqual(msg, "")
+        self.assertEqual((cfg["fallback_ep"]["name"], cfg["fallbacks"],
+                          cfg["fallbacks_used"]), ("C", 7, 0))
+        for none in ("none", "", None):
+            msg, cfg, _ep, _p = self.start(fallback=none)
+            self.assertEqual((msg, cfg["fallback_ep"], cfg["fallbacks"]),
+                             ("", None, 50))
+
+    def test_refusals(self):
+        for fallback, words in (("G", "must differ"), ("X", "not in the list"),
+                                ("K", "has no API key")):
+            msg, cfg, _ep, _p = self.start(fallback=fallback)
+            self.assertIn(words, msg)
+            self.assertIsNone(cfg)
+        msg, cfg, _ep, _p = self.start(fallback="C", fallbacks="-3")
+        self.assertIn("Fallbacks per run", msg)
+
+
+class RegistryFallback1150(unittest.TestCase):
+    """Shell 1.15.0: the default fallback survives the shell's normalize()
+    and the describer's backfill, and is never the default itself."""
+
+    def test_round_trip(self):
+        cand = {"endpoints": [dict(ep("gemini"), name="G"),
+                              dict(ep("anthropic"), name="C")],
+                "default": "G", "fallback": "C"}
+        self.assertEqual(SHELL.validate(cand), "")
+        saved = SHELL.normalize(cand)
+        self.assertEqual(saved["fallback"], "C")
+        self.assertEqual(M.backfill_ai_config(saved)["fallback"], "C")
+
+    def test_what_is_refused_or_dropped(self):
+        eps = [dict(ep("gemini"), name="G"), dict(ep("anthropic"), name="C")]
+        self.assertIn("must differ", SHELL.validate(
+            {"endpoints": eps, "default": "G", "fallback": "G"}))
+        self.assertIn("not in the list", SHELL.validate(
+            {"endpoints": eps, "default": "G", "fallback": "Z"}))
+        for bad in ("G", "Z"):
+            for f in (SHELL.normalize, M.backfill_ai_config):
+                self.assertEqual(f({"endpoints": eps, "default": "G",
+                                    "fallback": bad})["fallback"], "",
+                                 (f.__name__, bad))
+        self.assertEqual(SHELL.normalize({"endpoints": eps})["fallback"], "")
+
+    def test_the_settings_page_sets_it(self):
+        ui = (Path(SHELL.__file__).parent / "ui.py").read_text(
+            encoding="utf-8")
+        self.assertIn('id="aiMFallback"', ui)
+        self.assertIn('pill ok">fallback</span>', ui)
+        self.assertEqual(ui.count("fallback: AI_CFG.fallback"), 2)
+
+    def test_the_form_keeps_both_controls(self):
+        self.assertIn("fallback", M.FORM_FIELDS)
+        self.assertIn("fallbacks", M.FORM_FIELDS)
+        self.assertIn('<label for="fallback">Fallback endpoint</label>',
+                      M.PAGE)
+        self.assertIn('<label for="fallbacks">Fallbacks per run</label>',
+                      M.PAGE)
+        self.assertIn("fallback:$('fallback').value", M.PAGE)
+
+
+class HistoricalTexts1160(unittest.TestCase):
+    """1.16.0: the factory profile Archival is now Historical Texts, v1.5;
+    its version is said wherever the profile is named."""
+
+    def test_the_factory_profiles(self):
+        self.assertEqual([p["name"] for p in M.FACTORY_PROFILES],
+                         ["Historical Texts", "Alt text only"])
+        self.assertEqual(M.DEFAULT_PROFILE_CONFIG["default"],
+                         "Historical Texts")
+        self.assertEqual(M.validate_profiles(
+            {"profiles": M.FACTORY_PROFILES,
+             "default": "Historical Texts"}), "")
+        self.assertIn('Formerly "Archival"',
+                      M.FACTORY_PROFILES[0]["description"])
+
+    def test_the_prompt_carries_the_reviewed_rules(self):
+        p = M.HISTORICAL_TEXTS_PROMPT
+        for phrase in ("in your own words throughout",
+                       "keeps the spelling it has in the image",
+                       "ink stamps, bookplates, labels, shelf marks",
+                       "both pages are the subject",
+                       "a logo or watermark added to the scan file",
+                       "describe it briefly as what it looks like",
+                       "Do not correct a misspelling",
+                       "transcribe it as &",
+                       "Object type: exactly one of",
+                       "Historical language:",
+                       "Possible identification:",
+                       "Rules about people",
+                       "--- ALT TEXT ---", "--- DESCRIPTION ---",
+                       "--- TRANSCRIPTION ---", "--- NOTES ---"):
+            self.assertIn(phrase, p)
+        self.assertNotIn("Write in American English (gray", p)
+
+    def test_the_version_is_the_factory_texts(self):
+        ht = dict(M.FACTORY_PROFILES[0])
+        self.assertEqual(M.prompt_version(ht), "1.6")
+        self.assertEqual(M.profile_label(ht),
+                         "Historical Texts (prompt v1.6)")
+        edited = dict(ht, prompt=ht["prompt"] + " ")
+        self.assertEqual((M.prompt_version(edited), M.profile_label(edited)),
+                         ("1.6", "Historical Texts (prompt v1.6, edited)"))
+        old = {"name": "Archival", "prompt": M.ARCHIVAL_PROMPT}
+        self.assertEqual(M.profile_label(old), "Archival (prompt v1.3)")
+        named = {"name": "Archival v1.3", "prompt": M.ARCHIVAL_PROMPT}
+        self.assertEqual(M.profile_label(named), "Archival v1.3")
+        other = {"name": "Historical Photographs v1.4", "prompt": "x"}
+        self.assertEqual(M.profile_label(other),
+                         "Historical Photographs v1.4")
+        self.assertEqual(M.profile_label(M.FACTORY_PROFILES[1]),
+                         "Alt text only")
+
+    def test_the_sidecar_says_the_version(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        img = os.path.join(tmp, "page.jpg")
+        Path(img).write_bytes(b"x")
+        entry = M._entry(img, "page.jpg", {})
+        real = (M.prepare_image, M.ai_generate_with_retry)
+        self.addCleanup(lambda: (setattr(M, "prepare_image", real[0]),
+                                 setattr(M, "ai_generate_with_retry",
+                                         real[1])))
+        M.prepare_image = lambda p, d, h: (b"img", "image/jpeg", "")
+        M.ai_generate_with_retry = lambda *a, **k: (
+            "--- ALT TEXT ---\nA title page.\n--- NOTES ---\n"
+            "Uncertain: None.\n",
+            {"in": 1, "out": 1, "think": 0, "cache_read": 0}, 0)
+        text = M.describe_one(entry, ep("gemini"), dict(M.FACTORY_PROFILES[0]),
+                              2000, 0, False, lambda s: None,
+                              lambda *a, **k: None)[0]
+        self.assertIn("Profile:       Historical Texts (prompt v1.6)\n", text)
+
+    def _state_from_the_page(self, prompt):
+        """GET /api/state from the real handler, with a remembered form
+        naming Archival and a profile file whose Archival has `prompt`."""
+        import threading
+        import urllib.request as ur
+        from http.server import ThreadingHTTPServer
+        tmp = Path(tempfile.mkdtemp())
+        real = (M.FORM_PATH, M.PROFILE_PATH, dict(M.STATE))
+        M.PROFILE_PATH = tmp / "image_describer.json"
+        M.PROFILE_PATH.write_text(json.dumps({
+            "profiles": [{"name": "Archival", "description": "d",
+                          "prompt": prompt, "max_alt_chars": 125}],
+            "default": "Archival"}), encoding="utf-8")
+        M.FORM_PATH = tmp / "form.json"
+        M.FORM_PATH.write_text(json.dumps({
+            "fields": {"profile": "Archival", "delay": "2"},
+            "parents": []}), encoding="utf-8")
+        for key in ("form_loaded", "form_followed", "form"):
+            M.STATE.pop(key, None)
+        session = M.load_session(Path("/nonexistent/session.json"))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                                  M.make_handler(session,
+                                                 M.build_page(session)))
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        opener = ur.build_opener(ur.ProxyHandler({}))
+        try:
+            req = ur.Request("http://127.0.0.1:{}/api/state".format(port),
+                             headers={"Host": "127.0.0.1:{}".format(port)})
+            with opener.open(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            M.FORM_PATH, M.PROFILE_PATH = real[0], real[1]
+            M.STATE.clear()
+            M.STATE.update(real[2])
+            M._set_prompt_notice("")
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_saved_form_follows_archival(self):
+        """Driven through the page's GET /api/state."""
+        form = self._state_from_the_page(M.ARCHIVAL_PROMPT)["form"]
+        self.assertEqual(form["fields"]["profile"], "Historical Texts")
+        self.assertEqual(form["fields"]["delay"], "2")
+
+    def test_a_saved_form_keeps_an_edited_archival(self):
+        form = self._state_from_the_page(M.ARCHIVAL_PROMPT + "!")["form"]
+        self.assertEqual(form["fields"]["profile"], "Archival")
+
+    def test_the_run_names_the_version(self):
+        """Driven through describe_worker: the start line and the Summary's
+        Profile line carry the version, as the sidecar does."""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        img = os.path.join(tmp, "a.jpg")
+        Path(img).write_bytes(b"x")
+        entry = {"path": img, "name": "a.jpg", "rel": "a.jpg", "ctx": "",
+                 "article": "", "title": "", "size": 1, "admin_url": "",
+                 "sidecar": ""}
+        written, said = {}, []
+
+        def capture(path, rows, pairs, rgb):
+            written["pairs"] = dict(pairs)
+        real = (M.prepare_image, M.write_report, M.log)
+        self.addCleanup(lambda: setattr(M, "prepare_image", real[0]) or
+                        setattr(M, "write_report", real[1]) or
+                        setattr(M, "log", real[2]))
+        M.prepare_image = lambda p, d, h: (b"img", "image/png", "")
+        M.write_report = capture
+        M.log = lambda m, *a: said.append(str(m))
+        body = {"candidates": [{"content": {"parts": [{"text": REPLY}]},
+                                "finishReason": "STOP"}]}
+        cfg = {"entries": [entry], "dest": "beside", "concurrency": 1,
+               "delay": 0, "out_dir": tmp, "run_stamp": "t",
+               "source": "test", "max_dim": 2000, "retries": 0,
+               "max_tokens": 8000, "skip": False, "endpoint": "G",
+               "profile": "Historical Texts", "have_pymupdf": False}
+        with StreamPatch(["data: " + json.dumps(body)]):
+            M.describe_worker({"branding": {}}, cfg, ep("gemini"),
+                              dict(M.FACTORY_PROFILES[0]))
+        self.assertTrue(any("profile 'Historical Texts (prompt v1.6)'" in m
+                            for m in said), said)
+        self.assertTrue(written["pairs"]["Profile"].startswith(
+            "Historical Texts (prompt v1.6) (alt-text limit"))
+
+    def test_the_record_check_forbids_outside_knowledge(self):
+        p = M.RECORD_CHECK_PROMPT
+        self.assertIn("not what you may know from elsewhere", p)
+        self.assertIn("when a design, product, building, vehicle or style "
+                      "first appeared", p)
+        self.assertIn("Do not date the image from what it shows", p)
 
 
 class RecordReplyMerge112(unittest.TestCase):
@@ -2316,7 +3281,9 @@ class RecordWiring112(unittest.TestCase):
 
     def test_every_describe_one_call_passes_the_record_settings(self):
         found = self.calls("describe_one")
-        self.assertGreaterEqual(len(found), 2)    # the run and Preview
+        self.assertGreaterEqual(len(found), 1)    # describe_with_fallback()
+        # 1.15.0: the run and Preview reach it through describe_with_fallback
+        self.assertGreaterEqual(len(self.calls("describe_with_fallback")), 2)
         for c in found:
             self.assertEqual({k.arg for k in c.keywords} &
                              {"records", "record_check", "notice"},
@@ -2331,8 +3298,9 @@ class RecordWiring112(unittest.TestCase):
                           "line {}".format(c.lineno))
 
     def test_report_columns_appended_and_linked(self):
-        self.assertEqual(M.REPORT_HEADERS[-2:], ["Record URL",
-                                                 "Record Check"])
+        # 1.15.0 appended Fallback after them, 1.18.1 Translation Chars.
+        self.assertEqual(M.REPORT_HEADERS[-4:-2], ["Record URL",
+                                                   "Record Check"])
         self.assertIn(M.REPORT_HEADERS.index("Record URL") + 1,
                       M.REPORT_LINK_COLS)
         self.assertEqual(M.REPORT_HEADERS[17], "Admin Record URL")
@@ -2422,6 +3390,675 @@ class ValidateStartRecords112(unittest.TestCase):
         msg, cfg, _e, _p = self.base(record_book=good, record_check="all")
         self.assertEqual(msg, "")
         self.assertIn(("sample-gallery", "1046"), cfg["records"])
+
+
+def _write_tiff(path, w, h, dpi):
+    """A baseline uncompressed RGB TIFF with its resolution tags, written
+    by hand: PyMuPDF reads TIFF but does not write it."""
+    import struct
+    raw = bytes([90, 120, 200]) * (w * h)
+    entries = [(256, 4, 1, w), (257, 4, 1, h), (258, 3, 3, None),
+               (259, 3, 1, 1), (262, 3, 1, 2), (273, 4, 1, None),
+               (277, 3, 1, 3), (278, 4, 1, h), (279, 4, 1, len(raw)),
+               (282, 5, 1, None), (283, 5, 1, None), (296, 3, 1, 2)]
+    after = 8 + 2 + len(entries) * 12 + 4
+    bps, xres = after, after + 6
+    yres, strip = xres + 8, xres + 16
+    out = bytearray(b"II*\x00" + struct.pack("<I", 8)
+                    + struct.pack("<H", len(entries)))
+    for tag, typ, cnt, val in entries:
+        val = {258: bps, 273: strip, 282: xres, 283: yres}.get(tag, val)
+        if typ == 3 and cnt == 1:
+            out += struct.pack("<HHIHH", tag, typ, cnt, val, 0)
+        else:
+            out += struct.pack("<HHII", tag, typ, cnt, val)
+    out += struct.pack("<I", 0) + struct.pack("<HHH", 8, 8, 8)
+    out += struct.pack("<II", dpi, 1) + struct.pack("<II", dpi, 1) + raw
+    Path(path).write_bytes(bytes(out))
+
+
+try:
+    import fitz as _FITZ                # noqa: E402
+except ImportError:
+    _FITZ = None
+
+
+@unittest.skipIf(_FITZ is None, "PyMuPDF is not installed")
+class ImagePixels1143(unittest.TestCase):
+    """1.14.3: PyMuPDF's page for an image file is in points (pixels x 72 /
+    dpi); the describer measures and sends in pixels. Each fixture is a
+    real high-resolution file, so the old code sends it far smaller."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="dcid-px-")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def raster(self, name, w, h, dpi, fmt):
+        pix = _FITZ.Pixmap(_FITZ.csRGB, _FITZ.IRect(0, 0, w, h), False)
+        pix.clear_with(200)
+        pix.set_dpi(dpi, dpi)
+        path = os.path.join(self.dir, name)
+        Path(path).write_bytes(pix.tobytes(fmt))
+        return path
+
+    def sent_size(self, data):
+        pix = _FITZ.Pixmap(data)
+        return pix.width, pix.height
+
+    def near(self, got, want):
+        self.assertTrue(all(abs(g - w) <= 1 for g, w in zip(got, want)),
+                        (got, want))
+
+    def test_dimensions_are_pixels_not_points(self):
+        path = self.raster("a.jpg", 2400, 1600, 300, "jpeg")
+        doc = _FITZ.open(path)
+        self.assertLess(doc[0].rect.width, 600)   # the fixture is high-dpi
+        doc.close()
+        self.assertEqual(M.image_dimensions(path), (2400, 1600))
+
+    def test_a_high_dpi_tiff_is_sent_at_its_pixels(self):
+        path = os.path.join(self.dir, "scan.tif")
+        _write_tiff(path, 600, 900, 400)
+        data, mime, note = M.prepare_image(path, 2000, True)
+        self.near(self.sent_size(data), (600, 900))
+        self.assertEqual(mime, "image/jpeg")
+        self.assertTrue(note.startswith("converted from TIF, sent at"), note)
+        self.assertIn("600×900 px", note)
+        self.assertNotIn("the image is", note)
+
+    def test_a_tiff_over_the_limit_is_scaled_by_its_pixels(self):
+        path = os.path.join(self.dir, "wide.tif")
+        _write_tiff(path, 1200, 800, 400)
+        data, _mime, note = M.prepare_image(path, 600, True)
+        self.near(self.sent_size(data), (600, 400))
+        self.assertIn("(the image is 1200×800 px)", note)
+
+    def test_a_jpeg_over_the_limit_is_downscaled_though_its_points_are_not(self):
+        path = self.raster("big.jpg", 2400, 1600, 300, "jpeg")
+        self.assertLess(os.path.getsize(path), M.MAX_SEND_BYTES)
+        data, _mime, note = M.prepare_image(path, 2000, True)
+        self.near(self.sent_size(data), (2000, 1333))
+        self.assertEqual(note, "downscaled from 2400×1600 to {}×{} px".format(
+            *self.sent_size(data)))
+
+    def test_a_file_too_large_to_send_keeps_its_pixels(self):
+        # Noise: the PNG is large and its JPEG re-encoding smaller, so a
+        # send limit just under the PNG forces a re-encode that then fits.
+        pix = _FITZ.Pixmap(_FITZ.csRGB, 900, 600,
+                           bytes(os.urandom(900 * 600 * 3)), False)
+        pix.set_dpi(300, 300)
+        path = os.path.join(self.dir, "heavy.png")
+        Path(path).write_bytes(pix.tobytes("png"))
+        real = M.MAX_SEND_BYTES
+        M.MAX_SEND_BYTES = os.path.getsize(path) - 1
+        try:
+            data, _mime, note = M.prepare_image(path, 2000, True)
+        finally:
+            M.MAX_SEND_BYTES = real
+        self.near(self.sent_size(data), (900, 600))
+        self.assertTrue(note.startswith("re-encoded at 900×600 px"), note)
+
+    def test_a_small_image_is_sent_as_it_is(self):
+        path = self.raster("small.jpg", 1024, 698, 300, "jpeg")
+        raw = Path(path).read_bytes()
+        data, _mime, note = M.prepare_image(path, 2000, True)
+        self.assertEqual((data, note), (raw, ""))
+
+
+PROFILE_VERSION_HARNESS = r"""
+const els = {};
+function mk(id){ return {id:id, value:'', checked:false, textContent:'',
+  style:{display:''}, hidden:false, listeners:{}, children:[],
+  addEventListener(t,f){ this.listeners[t]=f; }, focus(){}, select(){},
+  append(...c){ this.children.push(...c); }, className:'' }; }
+function $(id){ return els[id] || (els[id] = mk(id)); }
+const document = {activeElement:null, createElement(t){ return mk(t); }};
+let saved = [];
+async function api(path, body){
+  saved.push(JSON.parse(JSON.stringify(body)));
+  return {ok:true, config: body, edited: []}; }
+function showOk(){} function showErr(){} function clearErr(){}
+function closeModal(){} function confirm(){ return true; }
+let profIndex=-1, lastFocus=null;
+let profEdited=new Set(), profLoaded={version:'',prompt_sha:''};
+const LONG = 'Describe the image. --- ALT TEXT --- then the alt text, briefly.';
+const SHA = 'a'.repeat(64);
+let profCfg = {profiles:[
+  {name:'Photographs', description:'d', prompt:LONG, max_alt_chars:125,
+   version:'1.4', prompt_sha:SHA},
+  {name:'Plain', description:'d', prompt:LONG, max_alt_chars:125,
+   version:'', prompt_sha:''}], 'default':'Photographs'};
+__SECTION__
+(async function(){
+  const out = {};
+  const last = () => saved[saved.length - 1];
+  /* The prompt changed, the version kept: the old fingerprint goes back,
+     so the module can tell the prompt was edited. */
+  openProf(0);
+  out.verShown = $('p_ver').value;
+  $('p_prompt').value = LONG + ' EDITED';
+  await $('p_save').listeners.click();
+  out.keptVersion = last().profiles[0].version;
+  out.keptSha = last().profiles[0].prompt_sha;
+  /* A new version: no fingerprint, so the module stamps the prompt as
+     saved now. */
+  openProf(0);
+  $('p_ver').value = ' 1.5 ';
+  await $('p_save').listeners.click();
+  out.newVersion = last().profiles[0].version;
+  out.newSha = last().profiles[0].prompt_sha;
+  /* The version cleared: no fingerprint either. */
+  openProf(0);
+  $('p_ver').value = '';
+  await $('p_save').listeners.click();
+  out.clearedSha = last().profiles[0].prompt_sha;
+  /* A new profile with a version: stamped by the module. */
+  profCfg.profiles[0].version = '1.4'; profCfg.profiles[0].prompt_sha = SHA;
+  openProf(-1);
+  $('p_name').value = 'Fresh'; $('p_prompt').value = LONG;
+  $('p_ver').value = '2';
+  await $('p_save').listeners.click();
+  const fresh = last().profiles.find(p => p.name === 'Fresh');
+  out.freshSha = fresh.prompt_sha; out.freshVersion = fresh.version;
+  /* A copy keeps the version and the fingerprint it came with. */
+  profCfg.profiles[0].version = '1.4'; profCfg.profiles[0].prompt_sha = SHA;
+  openProf(0);
+  $('p_dup').listeners.click();
+  await $('p_save').listeners.click();
+  const copy = last().profiles[last().profiles.length - 1];
+  out.copyVersion = copy.version; out.copySha = copy.prompt_sha;
+  /* An edited prompt is said in the dialog and in the table. */
+  profCfg.profiles = profCfg.profiles.slice(0, 2);
+  profCfg.profiles[0].version = '1.4'; profCfg.profiles[0].prompt_sha = SHA;
+  profEdited = new Set(['Photographs']);
+  openProf(0);
+  out.noteShown = !$('p_vnote').hidden;
+  out.note = $('p_vnote').textContent;
+  openProf(1);
+  out.noteHiddenForAnother = $('p_vnote').hidden;
+  /* The stub keeps children across renders; the page's own
+     textContent='' clears a real table. */
+  $('profbody').children = [];
+  renderProfiles();
+  const rows = $('profbody').children;
+  out.cells = rows.map(r => r.children[1].textContent);
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+class ProfileVersion1170(unittest.TestCase):
+    """1.17.0: a stored prompt version, and the fingerprint of the prompt it
+    was given to, so a label never claims a version the text no longer
+    is."""
+
+    def p(self, **kw):
+        base = {"name": "Photographs", "description": "d",
+                "prompt": "Describe it. --- ALT TEXT --- " + "x" * 40,
+                "max_alt_chars": 125}
+        base.update(kw)
+        return base
+
+    def test_the_label(self):
+        p = self.p(version="1.4")
+        p["prompt_sha"] = M.prompt_fingerprint(p["prompt"])
+        self.assertEqual(M.profile_label(p), "Photographs (prompt v1.4)")
+        self.assertFalse(M.prompt_edited(p))
+        edited = dict(p, prompt=p["prompt"] + " ")
+        self.assertTrue(M.prompt_edited(edited))
+        self.assertEqual(M.profile_label(edited),
+                         "Photographs (prompt v1.4, edited)")
+        named = dict(p, name="Photographs v1.4")
+        self.assertEqual(M.profile_label(named), "Photographs v1.4")
+        self.assertEqual(M.profile_label(dict(named, prompt="changed")),
+                         "Photographs v1.4 (prompt v1.4, edited)")
+        self.assertEqual(M.profile_label(self.p(version="", prompt_sha="")),
+                         "Photographs")
+        # A profile saved before 1.17.0 (no version key) with a factory text
+        # gets that text's version; with any other text, none.
+        old = {"name": "Archival", "prompt": M.ARCHIVAL_PROMPT}
+        self.assertEqual(M.profile_label(old), "Archival (prompt v1.3)")
+        self.assertEqual(M.profile_label({"name": "Mine", "prompt": "p"}),
+                         "Mine")
+
+    def test_the_factory_profiles_carry_their_versions(self):
+        ht, alt = M.FACTORY_PROFILES
+        self.assertEqual((ht["version"], ht["prompt_sha"]),
+                         ("1.6", M.prompt_fingerprint(ht["prompt"])))
+        self.assertEqual((alt["version"], alt["prompt_sha"]), ("", ""))
+        self.assertEqual(M.profile_label(ht),
+                         "Historical Texts (prompt v1.6)")
+
+    def test_backfill_stamps_and_keeps(self):
+        given = self.p(version="1.4")
+        kept = self.p(name="Kept", version="2", prompt_sha="b" * 64)
+        none = self.p(name="None", version="", prompt_sha="c" * 64)
+        old = {"name": "Old", "prompt": M.ARCHIVAL_PROMPT,
+               "max_alt_chars": 125}
+        cfg = M.backfill_profiles({"profiles": [given, kept, none, old],
+                                   "default": "Kept"})
+        by = {p["name"]: p for p in cfg["profiles"]}
+        self.assertEqual(by["Photographs"]["prompt_sha"],
+                         M.prompt_fingerprint(given["prompt"]))
+        self.assertEqual(by["Kept"]["prompt_sha"], "b" * 64)
+        self.assertEqual((by["None"]["version"], by["None"]["prompt_sha"]),
+                         ("", ""))
+        self.assertEqual((by["Old"]["version"], by["Old"]["prompt_sha"]),
+                         ("1.3", M.prompt_fingerprint(M.ARCHIVAL_PROMPT)))
+        self.assertEqual(M.profiles_edited(cfg), ["Kept"])
+
+    def test_the_upgrade_gives_historical_texts_its_version(self):
+        cfg = M.backfill_profiles({"profiles": [
+            {"name": "Archival", "prompt": M.ARCHIVAL_PROMPT_V12,
+             "max_alt_chars": 125}], "default": "Archival"}, migrate=True)
+        ht = cfg["profiles"][0]
+        self.assertEqual((ht["name"], ht["version"], ht["prompt_sha"]),
+                         ("Historical Texts", "1.6",
+                          M.prompt_fingerprint(M.HISTORICAL_TEXTS_PROMPT)))
+
+    def test_validation(self):
+        def check(**kw):
+            return M.validate_profiles({"profiles": [self.p(**kw)],
+                                        "default": ""})
+        self.assertEqual(check(version="1.4"), "")
+        self.assertEqual(check(version=""), "")
+        self.assertEqual(check(version="5.1", prompt_sha="d" * 64), "")
+        self.assertIn("numbers separated by dots", check(version="v1.4"))
+        self.assertIn("numbers separated by dots", check(version="1.4 beta"))
+        self.assertIn("fingerprint", check(version="1.4", prompt_sha="zz"))
+
+    def test_the_sidecar_says_edited(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        img = os.path.join(tmp, "page.jpg")
+        Path(img).write_bytes(b"x")
+        entry = M._entry(img, "page.jpg", {})
+        real = (M.prepare_image, M.ai_generate_with_retry)
+        self.addCleanup(lambda: (setattr(M, "prepare_image", real[0]),
+                                 setattr(M, "ai_generate_with_retry",
+                                         real[1])))
+        M.prepare_image = lambda p, d, h: (b"img", "image/jpeg", "")
+        M.ai_generate_with_retry = lambda *a, **k: (
+            "--- ALT TEXT ---\nA page.\n--- NOTES ---\nUncertain: None.\n",
+            {"in": 1, "out": 1, "think": 0, "cache_read": 0}, 0)
+        p = self.p(version="1.4", prompt_sha="e" * 64)
+        text = M.describe_one(entry, ep("gemini"), p, 2000, 0, False,
+                              lambda s: None, lambda *a, **k: None)[0]
+        self.assertIn("Profile:       Photographs (prompt v1.4, edited)\n",
+                      text)
+
+    def _post(self, path, body=None):
+        """POST (or GET when body is None) to the real handler."""
+        import threading
+        import urllib.request as ur
+        from http.server import ThreadingHTTPServer
+        session = M.load_session(Path("/nonexistent/session.json"))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0),
+                                  M.make_handler(session,
+                                                 M.build_page(session)))
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        opener = ur.build_opener(ur.ProxyHandler({}))
+        try:
+            headers = {"Host": "127.0.0.1:{}".format(port)}
+            data = None
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+                data = json.dumps(body).encode("utf-8")
+            req = ur.Request("http://127.0.0.1:{}{}".format(port, path),
+                             data=data, headers=headers,
+                             method="POST" if body is not None else "GET")
+            try:
+                with opener.open(req, timeout=10) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except ur.HTTPError as e:
+                return json.loads(e.read().decode("utf-8"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_saving_through_the_page_route(self):
+        """Driven through POST and GET /api/profiles: a new version is
+        stamped with the prompt as saved; the prompt changed under the same
+        version is reported edited, and the sidecar label says so."""
+        tmp = Path(tempfile.mkdtemp())
+        real = M.PROFILE_PATH
+        M.PROFILE_PATH = tmp / "image_describer.json"
+        self.addCleanup(lambda: (setattr(M, "PROFILE_PATH", real),
+                                 shutil.rmtree(tmp, True),
+                                 M._set_prompt_notice("")))
+        first = self._post("/api/profiles", {
+            "profiles": [self.p(version="1.4", prompt_sha="")],
+            "default": "Photographs"})
+        prof = first["config"]["profiles"][0]
+        self.assertEqual(prof["prompt_sha"],
+                         M.prompt_fingerprint(prof["prompt"]))
+        self.assertEqual(first["edited"], [])
+        changed = dict(prof, prompt=prof["prompt"] + " More.")
+        second = self._post("/api/profiles", {"profiles": [changed],
+                                              "default": "Photographs"})
+        self.assertEqual(second["edited"], ["Photographs"])
+        got = self._post("/api/profiles")
+        self.assertEqual(got["edited"], ["Photographs"])
+        self.assertEqual(M.profile_label(got["config"]["profiles"][0]),
+                         "Photographs (prompt v1.4, edited)")
+        refused = self._post("/api/profiles", {
+            "profiles": [self.p(version="one")], "default": ""})
+        self.assertIn("numbers separated by dots", refused.get("error", ""))
+
+    def test_the_page_keeps_or_clears_the_fingerprint(self):
+        """Driven in node: the page's own profile code against a stub DOM."""
+        import re
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not on PATH")
+        html = M.build_page({"branding": {}}).decode("utf-8")
+        self.assertIn('id="p_ver"', html)
+        script = "\n".join(re.findall(r"<script>(.*?)</script>", html, re.S))
+        a = script.index("/* ---- profiles ---")
+        b = script.index("/* ---- endpoints ---", a)
+        js = PROFILE_VERSION_HARNESS.replace("__SECTION__", script[a:b])
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(js)
+            name = fh.name
+        try:
+            done = subprocess.run([node, name], capture_output=True,
+                                  text=True, encoding="utf-8",
+                                  errors="replace", timeout=30)
+        finally:
+            os.unlink(name)
+        self.assertEqual(done.returncode, 0, done.stderr[-800:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["verShown"], "1.4")
+        self.assertEqual((out["keptVersion"], out["keptSha"]),
+                         ("1.4", "a" * 64))
+        self.assertEqual((out["newVersion"], out["newSha"]), ("1.5", ""))
+        self.assertEqual(out["clearedSha"], "")
+        self.assertEqual((out["freshVersion"], out["freshSha"]), ("2", ""))
+        self.assertEqual((out["copyVersion"], out["copySha"]),
+                         ("1.4", "a" * 64))
+        self.assertTrue(out["noteShown"])
+        self.assertIn("version 1.4", out["note"])
+        self.assertTrue(out["noteHiddenForAnother"])
+        self.assertEqual(out["cells"], ["v1.4, prompt edited", ""])
+
+
+class RomanYears1170(unittest.TestCase):
+    """1.17.0: a title page that dates itself in Roman numerals shows its
+    year, so the record check's year warning does not call it unseen."""
+
+    def test_the_forms(self):
+        R = M.roman_years_in
+        self.assertEqual(R("Printed M. DC. XIII."), {"1613"})
+        self.assertEqual(R("ANNO MDCXIII"), {"1613"})
+        self.assertEqual(R("m.dc.xiij"), {"1613"})
+        self.assertEqual(R("M.D.XXVIII."), {"1528"})
+        self.assertEqual(R("M DCC LXXVI"), {"1776"})
+        self.assertEqual(R("M. DC. XIII.\nI saw it"), {"1613"})
+        self.assertEqual(R("M. DC. XIII. C. Smith"), {"1613"})
+        self.assertEqual(R("MIX of words; Mme Curie; MCMXCIX"), {"1999"})
+        self.assertEqual(R("a M. CCCC. LXX. incunable"), set())
+        self.assertEqual(R("MDCXIIII"), set())
+        self.assertEqual(R("M; DC; XIII"), set())
+        self.assertEqual(R("Vol. C. MDCXIII"), {"1613"})
+        self.assertEqual(R(""), set())
+
+    def test_the_warning(self):
+        record = {"fields": [("Publication date (record)", "1614-01-01"),
+                             ("Title", "A Treatise of the Church")]}
+        first = {"TRANSCRIPTION": "OF THE CHVRCH\nM. DC. XIII.",
+                 "ALT TEXT": "Title page.", "DESCRIPTION": ""}
+        said = "The title page is dated 1613 (M. DC. XIII.)."
+        self.assertEqual(M.record_year_not_dated(first, dict(first), said,
+                                                 record), [])
+        bare = dict(first, TRANSCRIPTION="OF THE CHVRCH")
+        self.assertEqual(M.record_year_not_dated(bare, dict(bare), said,
+                                                 record), ["1613"])
+
+
+class FallbackLog1170(unittest.TestCase):
+    """1.17.0: the end-of-run Model log line says what the Summary's Model
+    served line says, fallback included. Driven through describe_worker
+    with the real process_one and fallback; only the image read, the model
+    and the workbook are stubbed."""
+
+    REPLY = Fallback1150.REPLY
+    setUp = Fallback1150.setUp
+    restore = Fallback1150.restore
+
+    def test_the_log_line_matches_the_summary(self):
+        said, written = [], {}
+        M.log = lambda m, *a, **k: said.append(str(m))
+        real = M.write_report
+        self.addCleanup(lambda: setattr(M, "write_report", real))
+
+        def capture(path, rows, pairs, rgb):
+            written["pairs"] = dict(pairs)
+        M.write_report = capture
+        self.behave = {"G": "The endpoint stopped generating early (the "
+                            "provider gave the reason 'recitation')"}
+        cfg = {"entries": [self.entry], "dest": "beside", "concurrency": 1,
+               "delay": 0, "out_dir": self.dir, "run_stamp": "t",
+               "source": "test", "max_dim": 2000, "retries": 0,
+               "max_tokens": 1000, "skip": False, "endpoint": "G",
+               "profile": "P", "have_pymupdf": False,
+               "fallback_ep": self.cla, "fallbacks": 50,
+               "fallbacks_used": 0}
+        M.describe_worker({"branding": {}}, cfg, self.gem,
+                          {"name": "P", "prompt": "p",
+                           "max_alt_chars": 125})
+        lines = [m for m in said if m.startswith("Model: ")]
+        self.assertEqual(len(lines), 1, said)
+        self.assertEqual(lines[0], "Model: " + written["pairs"]["Model served"])
+        self.assertNotIn("but the provider says", lines[0])
+
+
+class HistoricalTexts1180(unittest.TestCase):
+    """1.18.0: Historical Texts prompt v1.6 translates all text not in
+    English; an untouched v1.5 is upgraded, an edited one kept."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.real = (M.PROFILE_PATH, M.log)
+        M.PROFILE_PATH = self.tmp / "image_describer.json"
+        self.said = []
+        M.log = lambda m, *a, **k: self.said.append(str(m))
+        M._set_prompt_notice("")
+
+    def tearDown(self):
+        M.PROFILE_PATH, M.log = self.real
+        M._set_prompt_notice("")
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write(self, profiles, default="Historical Texts"):
+        M.PROFILE_PATH.write_text(json.dumps({"profiles": profiles,
+                                              "default": default}),
+                                  encoding="utf-8")
+
+    def test_the_texts_are_the_reviewed_drafts(self):
+        import hashlib
+        md5 = lambda t: hashlib.md5((t + "\n").encode("utf-8")).hexdigest()
+        self.assertEqual(md5(M.HISTORICAL_TEXTS_PROMPT_V15),
+                         "8313e4d18c1562ed68f070bc105feca4")
+        self.assertEqual(md5(M.HISTORICAL_TEXTS_PROMPT),
+                         "399446c3abbf8430565a4a62e4dc7f72")
+
+    def test_the_translation_rule(self):
+        p = M.HISTORICAL_TEXTS_PROMPT
+        for phrase in ("add an English translation of all of it",
+                       "headings, body text, captions, inscriptions and "
+                       "marginal notes",
+                       "[English translation (machine-generated, not "
+                       "verified)]",
+                       "zone by zone under the same labels as the "
+                       "transcription",
+                       "carry its [?] into the translation",
+                       "Never write a translation section for English text"):
+            self.assertIn(phrase, p)
+        self.assertNotIn("not of the body text", p)
+        self.assertIn("not of the body text", M.HISTORICAL_TEXTS_PROMPT_V15)
+        self.assertIn("v1.6 translates all text not in English",
+                      M.HISTORICAL_TEXTS_DESCRIPTION)
+
+    def test_the_versions(self):
+        self.assertEqual(M.prompt_version(
+            {"prompt": M.HISTORICAL_TEXTS_PROMPT_V15}), "1.5")
+        self.assertEqual(M.prompt_version(
+            {"prompt": M.HISTORICAL_TEXTS_PROMPT}), "1.6")
+        self.assertEqual(M.FACTORY_PROFILES[0]["version"], "1.6")
+        self.assertIn("prompt v1.6", M.STALE_PROMPT_NOTICE)
+
+    def test_an_untouched_v15_is_upgraded(self):
+        old = M.HISTORICAL_TEXTS_PROMPT_V15
+        self.write([{"name": "Historical Texts", "description": "d",
+                     "prompt": old, "max_alt_chars": 125, "version": "1.5",
+                     "prompt_sha": M.prompt_fingerprint(old)},
+                    {"name": "Mine", "description": "",
+                     "prompt": "x" * 50 + " --- ALT TEXT ---",
+                     "max_alt_chars": 125}], default="Mine")
+        cfg = M.load_profiles()
+        ht = cfg["profiles"][0]
+        self.assertEqual((ht["prompt"], ht["version"], ht["prompt_sha"],
+                          ht["description"]),
+                         (M.HISTORICAL_TEXTS_PROMPT, "1.6",
+                          M.prompt_fingerprint(M.HISTORICAL_TEXTS_PROMPT),
+                          M.HISTORICAL_TEXTS_DESCRIPTION))
+        self.assertEqual(cfg["default"], "Mine")
+        on_disk = json.loads(M.PROFILE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["profiles"][0]["version"], "1.6")
+        self.assertTrue(any("now has prompt v1.6" in m for m in self.said),
+                        self.said)
+        self.assertEqual(M.take_prompt_notice(), "")
+        # The next launch finds nothing to do.
+        before = M.PROFILE_PATH.read_text(encoding="utf-8")
+        self.said.clear()
+        M.load_profiles()
+        self.assertEqual(M.PROFILE_PATH.read_text(encoding="utf-8"), before)
+        self.assertEqual(self.said, [])
+
+    def test_a_file_from_before_stored_versions_is_upgraded_too(self):
+        self.write([{"name": "Historical Texts", "description": "d",
+                     "prompt": M.HISTORICAL_TEXTS_PROMPT_V15,
+                     "max_alt_chars": 125}])
+        cfg = M.load_profiles()
+        self.assertEqual((cfg["profiles"][0]["prompt"],
+                          cfg["profiles"][0]["version"]),
+                         (M.HISTORICAL_TEXTS_PROMPT, "1.6"))
+
+    def test_an_edited_v15_is_kept_and_says_so(self):
+        old = M.HISTORICAL_TEXTS_PROMPT_V15
+        self.write([{"name": "Historical Texts", "description": "d",
+                     "prompt": old + " Mine.", "max_alt_chars": 125,
+                     "version": "1.5",
+                     "prompt_sha": M.prompt_fingerprint(old)}])
+        before = M.PROFILE_PATH.read_text(encoding="utf-8")
+        cfg = M.load_profiles()
+        ht = cfg["profiles"][0]
+        self.assertEqual((ht["prompt"], ht["version"]), (old + " Mine.", "1.5"))
+        self.assertEqual(M.profile_label(ht),
+                         "Historical Texts (prompt v1.5, edited)")
+        self.assertEqual(M.PROFILE_PATH.read_text(encoding="utf-8"), before)
+        self.assertEqual(self.said, [])
+
+    def test_archival_goes_straight_to_v16(self):
+        self.write([{"name": "Archival", "description": "d",
+                     "prompt": M.ARCHIVAL_PROMPT, "max_alt_chars": 125}],
+                   default="Archival")
+        cfg = M.load_profiles()
+        self.assertEqual((cfg["profiles"][0]["name"],
+                          cfg["profiles"][0]["version"]),
+                         ("Historical Texts", "1.6"))
+        self.assertTrue(any("(prompt v1.6, formerly Archival)" in m
+                            for m in self.said), self.said)
+
+
+class Translation1181(unittest.TestCase):
+    """1.18.1: the translation block Historical Texts v1.6 adds at the end
+    of the TRANSCRIPTION section is counted apart, and the checks that
+    compare quotations with the image's text read the image's text only."""
+
+    LABEL = "[English translation (machine-generated, not verified)]"
+    TRANS = ("[Title page]\nTRACTATVS DE ECCLESIA\nOF THE CHVRCH AND "
+             "STATE\nM. DC. XIII.\n"
+             "[English translation (machine-generated, not verified)]\n"
+             "[Title page]\nA Treatise of the Church\nOf the church and "
+             "state\n1613")
+
+    def test_the_split(self):
+        shown, tr = M.split_translation(self.TRANS)
+        self.assertEqual(shown, "[Title page]\nTRACTATVS DE ECCLESIA\n"
+                                "OF THE CHVRCH AND STATE\nM. DC. XIII.")
+        self.assertTrue(tr.startswith(self.LABEL + "\n[Title page]"))
+        self.assertEqual(M.split_translation("[Top]\nWORDS"),
+                         ("[Top]\nWORDS", ""))
+        self.assertEqual(M.split_translation(None), ("", ""))
+        # A line that only mentions a translation is not the label.
+        self.assertEqual(M.split_translation("See [English translation] below"
+                                             " no")[1], "")
+        self.assertEqual(M.image_text(self.TRANS), M.split_translation(
+            self.TRANS)[0])
+
+    def test_a_respelling_is_judged_against_the_image(self):
+        merged = {"TRANSCRIPTION": self.TRANS,
+                  "ALT TEXT": 'Title page: "of the church and state".',
+                  "DESCRIPTION": ""}
+        self.assertEqual([c for _q, c in M.respelled_quotes(merged)],
+                         ["chvrch -> church"])
+        out, restored = M.restore_image_spelling(merged)
+        self.assertEqual(restored, ["church -> chvrch"])
+        self.assertIn('CHVRCH [sic]', out["ALT TEXT"])
+
+    def test_record_wording_is_judged_against_the_image(self):
+        record = {"fields": [("Record title", "Tractatus"),
+                             ("Description", "A Treatise of the Church, "
+                                             "printed 1613")]}
+        sections = {"TRANSCRIPTION": self.TRANS,
+                    "ALT TEXT": 'Title page, "A Treatise of the Church".',
+                    "DESCRIPTION": ""}
+        self.assertEqual(M.quoted_record_wording(sections, record),
+                         ["a treatise of the church"])
+
+    def test_sic_is_judged_against_the_image(self):
+        merged = {"TRANSCRIPTION": self.TRANS,
+                  "ALT TEXT": "Title page: of the church [sic].",
+                  "DESCRIPTION": ""}
+        self.assertEqual(M.sic_not_in_image(merged), ["church"])
+
+    def test_the_row_counts_them_apart(self):
+        """Driven through process_one with the real describe path; only the
+        image read and the model are stubbed."""
+        reply = ("--- ALT TEXT ---\nA title page.\n--- TRANSCRIPTION ---\n"
+                 + self.TRANS + "\n--- NOTES ---\nObject type: page\n"
+                 "Uncertain: None.\n")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        img = os.path.join(tmp, "page.jpg")
+        Path(img).write_bytes(b"x")
+        real = (M.prepare_image, M.ai_generate_with_retry, M.log)
+        self.addCleanup(lambda: (setattr(M, "prepare_image", real[0]),
+                                 setattr(M, "ai_generate_with_retry", real[1]),
+                                 setattr(M, "log", real[2])))
+        M.prepare_image = lambda p, d, h: (b"img", "image/jpeg", "")
+        M.log = lambda *a, **k: None
+        M.ai_generate_with_retry = lambda *a, **k: (
+            reply, {"in": 1, "out": 1, "think": 0, "cache_read": 0}, 0)
+        cfg = {"dest": "beside", "skip": False, "have_pymupdf": False,
+               "max_dim": 2000, "retries": 0, "max_tokens": 1000,
+               "fallback_ep": None, "fallbacks": 0, "fallbacks_used": 0}
+        row = M.process_one(M._entry(img, "page.jpg", {}), 1, cfg,
+                            ep("gemini"), {"name": "P", "prompt": "p",
+                                           "max_alt_chars": 125})
+        shown, tr = M.split_translation(self.TRANS)
+        self.assertEqual((row["tchars"], row["xchars"]),
+                         (len(shown), len(tr)))
+        values = M._row_values(row)
+        self.assertEqual(len(values), len(M.REPORT_HEADERS))
+        self.assertEqual(values[-1], len(tr))
+        self.assertEqual(M.REPORT_HEADERS[-1], "Translation Chars")
 
 
 if __name__ == "__main__":

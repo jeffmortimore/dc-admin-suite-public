@@ -1,6 +1,25 @@
 #!/usr/bin/env python3
 """Image Description Generator — DC Admin Suite module (version: MANIFEST).
 
+v1.14.1: a quotation in the record check's alt text or description that
+changes a word or two of the transcription (most often to the record's
+spelling) has the transcription's words put back, with [sic] after each
+unless the transcription marks it [?]; the row says what was restored
+(`restore_image_spelling()`). The first live run of 1.14.0 showed a
+record check respelling a word the draft had doubted, as on 12-02.
+
+v1.14.0, from the Special Collections review (round two): where a word
+of the image's text is spelled differently in the record and the
+reading is confident, the record check keeps the image's spelling and
+writes [sic] after the word. The quotation checks read past [sic], and
+`sic_not_in_image()` reports a [sic] after a word the transcription
+does not have.
+
+v1.13.0 removes the AI gate added in v1.11.0 (below): images staff
+submit are vetted and approved by a person first, so an image the
+downloader marks hidden or restricted is described like any other, in
+a run and in Preview. The downloader's reports are still read.
+
 v1.11.0 adds the AI gate the OCR & Accessibility Toolkit shares: an image
 goes to the endpoint only when the downloader's report marks it public
 (Visibility public, Access open or n/a), unless the run's override is on.
@@ -57,7 +76,7 @@ three differences that matter:
     flagged as an uncertain reading, so staff can triage instead of
     re-reading every file.
 
-SIDECAR FORMAT (factory profile "Archival"):
+SIDECAR FORMAT (factory profile "Historical Texts", formerly "Archival"):
 
     ================================================================================
     TEXT EQUIVALENT     **AI GENERATED**
@@ -66,7 +85,8 @@ SIDECAR FORMAT (factory profile "Archival"):
     Generated:     <timestamp> · DC Admin Suite · Image Description Generator 1.0
     Endpoint:      <name> (<kind>)
     Model:         <model>
-    Profile:       <profile>
+    Profile:       <profile>, with "(prompt v<version>)" when it has one
+                   and ", edited" once its prompt changed under that version
     Context ID / Article ID / Record URL / Record check, when known
 
     --- ACCESSIBILITY NOTICE ---------------------------------------------------
@@ -115,7 +135,7 @@ MANIFEST = {
     "id": "image-describer",
     "name": "Image Description Generator",
     "description": "Generate reviewable alt-text and transcription sidecar files for folders of scanned images, using a Gemini, OpenAI, or Claude endpoint.",
-    "version": "1.12.4",
+    "version": "1.18.1",
     "requires": ["openpyxl", "pymupdf"],
 }
 
@@ -123,7 +143,9 @@ import argparse
 import base64
 import concurrent.futures
 import datetime
+import difflib
 import glob
+import hashlib
 import html
 import importlib.util
 import json
@@ -389,15 +411,369 @@ or written in the image. If you recognise the work, give it on a separate \
 - If the image is purely decorative and carries no information, reply with \
 the ALT TEXT section alone."""
 
+# 1.16.0: the factory profile for text-bearing items, formerly "Archival".
+# Its numbering continues Archival's (v1.2, v1.3). v1.5 (1.16.0) is frozen
+# here as HISTORICAL_TEXTS_PROMPT_V15, so an untouched copy can be recognized
+# and upgraded; HISTORICAL_TEXTS_PROMPT, below it, is v1.6 (1.18.0), which
+# translates all text not in English. The texts are compared byte for byte
+# (prompt_version(), backfill_profiles()): never re-wrap or tidy them.
+HISTORICAL_TEXTS_NAME = "Historical Texts"
+ARCHIVAL_NAME = "Archival"
+HISTORICAL_TEXTS_PROMPT_V15 = (
+    'Role: You are an archivist and web-accessibility specialist (WCAG '
+    '2.1 AA) describing digitized library and archival materials that '
+    'carry text: books and pages from them, manuscripts, letters, '
+    'documents and forms, catalog cards, newspapers, maps, '
+    'advertisements and other printed ephemera.\n'
+    '\n'
+    'Task: Describe the attached image so that someone who cannot see '
+    'it receives the same information and function it carries. Reply '
+    'with ONLY the sections below, in this order, each introduced by '
+    'its rule line exactly as shown. Do not add any preamble, '
+    'commentary, or closing remark. Use American English spelling in '
+    'your own words throughout (for example color, gray, catalog). '
+    'Transcribed and quoted text keeps the spelling it has in the '
+    'image.\n'
+    '\n'
+    'The subject is the object the photograph or scan was made to '
+    'record, with everything on it: ink stamps, bookplates, labels, '
+    "shelf marks, marginal notes and the paper's own watermark are "
+    'part of the subject. Where the image shows an opening of two '
+    'facing pages, both pages are the subject. These belong to the '
+    'digitization, not the subject: a neighboring page, card or object '
+    'partly in frame, a ruler, a color bar, a hand or a book cradle '
+    'holding the item, a logo or watermark added to the scan file, and '
+    'scanner glare, dust or reflections. Do not describe, transcribe '
+    'or mention them, not even to say that one is there, unless they '
+    'hide or crop part of the subject. Where you cannot tell whether '
+    'something belongs to the object or to the digitization, describe '
+    'it briefly as what it looks like.\n'
+    '\n'
+    '--- ALT TEXT ---\n'
+    'One or two sentences, UNDER 125 CHARACTERS IN TOTAL, giving the '
+    'core meaning and purpose of the image. Lead with what the object '
+    'is and what it records (a title, a name, a date, a subject). Do '
+    'not open with its color, age, material or condition; add them '
+    'only if space remains and they matter. Where you give a title or '
+    'heading, quote it exactly as written, in quotation marks. Never '
+    'begin with "Image of", "Picture of", "Photo of", or "Scan of" — '
+    'assistive technology already announces that.\n'
+    '\n'
+    '--- DESCRIPTION ---\n'
+    'A fuller prose description, two to six sentences: what the object '
+    'is, its physical form and layout, its notable visual features '
+    '(illustrations, ornaments, stamps, seals, signatures), and its '
+    'condition, including anything that hides or crops part of its '
+    'text. Describe what is visible. Do not speculate about history '
+    'the image does not show.\n'
+    '\n'
+    '--- TRANSCRIPTION ---\n'
+    'Transcribe ALL legible text on the subject, preserving layout and '
+    'reading order. Introduce each distinct zone with a bracketed '
+    'label, for example [Left page - printed title page] or [Upper '
+    'right]. Transcribe printed and handwritten text in the original '
+    'language and spelling, keeping archaic forms, ligatures, '
+    'abbreviations, capitals, punctuation, quotation marks and dashes '
+    'as written, including terms that are outdated or offensive today; '
+    'they are part of the historical record. Do not correct a '
+    'misspelling. In handwriting an ampersand (&) is often written so '
+    'that it looks like a plus sign; where handwriting joins two names '
+    'or words with one, transcribe it as &. Where text is set in a '
+    'second color and that is meaningful, mark it (red).\n'
+    'Then, only where the layout, abbreviations, archaic forms or line '
+    'breaks make the text hard to follow, add one expanded reading of '
+    'the passage as continuous text, not a word-by-word glossary. Omit '
+    'the expanded reading when it would only repeat the transcription.\n'
+    'Only where text is not in English, add an English translation of '
+    'headings, colophons, captions and inscriptions — not of the body '
+    'text. Never write a translation section for English text, and '
+    'never write "not applicable".\n'
+    'Omit this entire section, rule line included, if the subject '
+    'carries no text.\n'
+    '\n'
+    '--- NOTES ---\n'
+    'Short "Label: value" lines, in this order, leaving out any line '
+    'that does not apply or that the image does not show (except '
+    'Uncertain, which is always written); never write "Unknown", '
+    '"None" or "Not applicable" as a value:\n'
+    'Object type: exactly one of: book, page, manuscript, letter, '
+    'document, catalog card, newspaper, map, printed ephemera, '
+    'photograph, other.\n'
+    'Title: as written on the object.\n'
+    'Creator: as written on the object.\n'
+    'Imprint: as written on the object.\n'
+    'Date: the date the object itself shows, as written.\n'
+    'Languages: the languages of its text.\n'
+    'Condition: tears, stains, foxing, fading, losses or repairs that '
+    'affect what can be read or seen.\n'
+    'Historical language: only when the transcribed text uses a term '
+    'for a racial, ethnic or social group that is outdated or '
+    'offensive today; name the term and say it is transcribed as '
+    'written. Do not explain what the term means or whom it refers to.\n'
+    'Possible identification: only if you recognize the work or '
+    'document from its text; say what you think it is, as a '
+    'possibility. This is the one place where knowledge from outside '
+    'the image may appear; never put it in the alt text, description, '
+    'Title, Creator, Imprint or Date.\n'
+    'Uncertain: one line naming each word or number you are not '
+    'confident you read correctly, and why. If any zone of the subject '
+    'contains text you did not transcribe — because it is reversed, '
+    'obscured, cropped, or too small — you MUST name that zone here. '
+    'Do not list things that are not the subject, decoration that '
+    'carries no text, or doubts about punctuation that change nothing '
+    'a reader would record. Write "Uncertain: None." only when all of '
+    "the subject's text is cleanly legible and transcribed above; it "
+    'asserts that every legible character on the subject appears '
+    'above.\n'
+    '\n'
+    'If the item is not a text but a photograph or picture, give '
+    'Object type: photograph and describe what it shows; transcribe '
+    'any caption or text in it as above.\n'
+    '\n'
+    'Rules about people — these outrank completeness:\n'
+    '- Where people are depicted (a portrait, an illustration, a '
+    "photograph pasted in), do not state or guess anyone's race, "
+    'ethnicity, nationality, religion, income or social class. '
+    'Describe only what is visible. Call someone a child or an adult, '
+    'or a man or a woman, only where it is unmistakable; never call '
+    'someone who may be younger than an adult a man or a woman.\n'
+    '- Never name a person, place or event unless the name is written '
+    'in the image, and then give it exactly as written.\n'
+    '\n'
+    'Accuracy rules — these outrank completeness:\n'
+    '- Transcribe only what is actually legible. Write [illegible] for '
+    'text you cannot read, and put [?] immediately after any word or '
+    'number you are unsure of.\n'
+    '- Never invent names, dates, places, or catalog numbers. If a '
+    'detail is not visible in the image, leave it out.\n'
+    '- Do not estimate a date, place, printer or work identity that is '
+    'not printed or written in the image, and use only what is visible '
+    'in this image, not what you may know about the work, its maker or '
+    'its time — except on the Possible identification line.\n'
+    '- Name an object by what it is, not by a use the image does not '
+    'show.\n'
+    '- If the image is purely decorative and carries no information, '
+    'reply with the ALT TEXT section alone.')
+HISTORICAL_TEXTS_PROMPT = (
+    'Role: You are an archivist and web-accessibility specialist (WCAG '
+    '2.1 AA) describing digitized library and archival materials that '
+    'carry text: books and pages from them, manuscripts, letters, '
+    'documents and forms, catalog cards, newspapers, maps, '
+    'advertisements and other printed ephemera.\n'
+    '\n'
+    'Task: Describe the attached image so that someone who cannot see '
+    'it receives the same information and function it carries. Reply '
+    'with ONLY the sections below, in this order, each introduced by '
+    'its rule line exactly as shown. Do not add any preamble, '
+    'commentary, or closing remark. Use American English spelling in '
+    'your own words throughout (for example color, gray, catalog). '
+    'Transcribed and quoted text keeps the spelling it has in the '
+    'image.\n'
+    '\n'
+    'The subject is the object the photograph or scan was made to '
+    'record, with everything on it: ink stamps, bookplates, labels, '
+    "shelf marks, marginal notes and the paper's own watermark are "
+    'part of the subject. Where the image shows an opening of two '
+    'facing pages, both pages are the subject. These belong to the '
+    'digitization, not the subject: a neighboring page, card or object '
+    'partly in frame, a ruler, a color bar, a hand or a book cradle '
+    'holding the item, a logo or watermark added to the scan file, and '
+    'scanner glare, dust or reflections. Do not describe, transcribe '
+    'or mention them, not even to say that one is there, unless they '
+    'hide or crop part of the subject. Where you cannot tell whether '
+    'something belongs to the object or to the digitization, describe '
+    'it briefly as what it looks like.\n'
+    '\n'
+    '--- ALT TEXT ---\n'
+    'One or two sentences, UNDER 125 CHARACTERS IN TOTAL, giving the '
+    'core meaning and purpose of the image. Lead with what the object '
+    'is and what it records (a title, a name, a date, a subject). Do '
+    'not open with its color, age, material or condition; add them '
+    'only if space remains and they matter. Where you give a title or '
+    'heading, quote it exactly as written, in quotation marks. Never '
+    'begin with "Image of", "Picture of", "Photo of", or "Scan of" — '
+    'assistive technology already announces that.\n'
+    '\n'
+    '--- DESCRIPTION ---\n'
+    'A fuller prose description, two to six sentences: what the object '
+    'is, its physical form and layout, its notable visual features '
+    '(illustrations, ornaments, stamps, seals, signatures), and its '
+    'condition, including anything that hides or crops part of its '
+    'text. Describe what is visible. Do not speculate about history '
+    'the image does not show.\n'
+    '\n'
+    '--- TRANSCRIPTION ---\n'
+    'Transcribe ALL legible text on the subject, preserving layout and '
+    'reading order. Introduce each distinct zone with a bracketed '
+    'label, for example [Left page - printed title page] or [Upper '
+    'right]. Transcribe printed and handwritten text in the original '
+    'language and spelling, keeping archaic forms, ligatures, '
+    'abbreviations, capitals, punctuation, quotation marks and dashes '
+    'as written, including terms that are outdated or offensive today; '
+    'they are part of the historical record. Do not correct a '
+    'misspelling. In handwriting an ampersand (&) is often written so '
+    'that it looks like a plus sign; where handwriting joins two names '
+    'or words with one, transcribe it as &. Where text is set in a '
+    'second color and that is meaningful, mark it (red).\n'
+    'Then, only where the layout, abbreviations, archaic forms or line '
+    'breaks make the text hard to follow, add one expanded reading of '
+    'the passage as continuous text, not a word-by-word glossary. Omit '
+    'the expanded reading when it would only repeat the transcription.\n'
+    'Where any text on the subject is not in English, add an English '
+    'translation of all of it — headings, body text, captions, '
+    'inscriptions and marginal notes — under the label [English '
+    'translation (machine-generated, not verified)], zone by zone '
+    'under the same labels as the transcription. Translate what the '
+    'transcription reads; where a reading is uncertain, carry its [?] '
+    'into the translation rather than guess. Never write a translation '
+    'section for English text, and never write "not applicable".\n'
+    'Omit this entire section, rule line included, if the subject '
+    'carries no text.\n'
+    '\n'
+    '--- NOTES ---\n'
+    'Short "Label: value" lines, in this order, leaving out any line '
+    'that does not apply or that the image does not show (except '
+    'Uncertain, which is always written); never write "Unknown", '
+    '"None" or "Not applicable" as a value:\n'
+    'Object type: exactly one of: book, page, manuscript, letter, '
+    'document, catalog card, newspaper, map, printed ephemera, '
+    'photograph, other.\n'
+    'Title: as written on the object.\n'
+    'Creator: as written on the object.\n'
+    'Imprint: as written on the object.\n'
+    'Date: the date the object itself shows, as written.\n'
+    'Languages: the languages of its text.\n'
+    'Condition: tears, stains, foxing, fading, losses or repairs that '
+    'affect what can be read or seen.\n'
+    'Historical language: only when the transcribed text uses a term '
+    'for a racial, ethnic or social group that is outdated or '
+    'offensive today; name the term and say it is transcribed as '
+    'written. Do not explain what the term means or whom it refers to.\n'
+    'Possible identification: only if you recognize the work or '
+    'document from its text; say what you think it is, as a '
+    'possibility. This is the one place where knowledge from outside '
+    'the image may appear; never put it in the alt text, description, '
+    'Title, Creator, Imprint or Date.\n'
+    'Uncertain: one line naming each word or number you are not '
+    'confident you read correctly, and why. If any zone of the subject '
+    'contains text you did not transcribe — because it is reversed, '
+    'obscured, cropped, or too small — you MUST name that zone here. '
+    'Do not list things that are not the subject, decoration that '
+    'carries no text, or doubts about punctuation that change nothing '
+    'a reader would record. Write "Uncertain: None." only when all of '
+    "the subject's text is cleanly legible and transcribed above; it "
+    'asserts that every legible character on the subject appears '
+    'above.\n'
+    '\n'
+    'If the item is not a text but a photograph or picture, give '
+    'Object type: photograph and describe what it shows; transcribe '
+    'any caption or text in it as above.\n'
+    '\n'
+    'Rules about people — these outrank completeness:\n'
+    '- Where people are depicted (a portrait, an illustration, a '
+    "photograph pasted in), do not state or guess anyone's race, "
+    'ethnicity, nationality, religion, income or social class. '
+    'Describe only what is visible. Call someone a child or an adult, '
+    'or a man or a woman, only where it is unmistakable; never call '
+    'someone who may be younger than an adult a man or a woman.\n'
+    '- Never name a person, place or event unless the name is written '
+    'in the image, and then give it exactly as written.\n'
+    '\n'
+    'Accuracy rules — these outrank completeness:\n'
+    '- Transcribe only what is actually legible. Write [illegible] for '
+    'text you cannot read, and put [?] immediately after any word or '
+    'number you are unsure of.\n'
+    '- Never invent names, dates, places, or catalog numbers. If a '
+    'detail is not visible in the image, leave it out.\n'
+    '- Do not estimate a date, place, printer or work identity that is '
+    'not printed or written in the image, and use only what is visible '
+    'in this image, not what you may know about the work, its maker or '
+    'its time — except on the Possible identification line.\n'
+    '- Name an object by what it is, not by a use the image does not '
+    'show.\n'
+    '- If the image is purely decorative and carries no information, '
+    'reply with the ALT TEXT section alone.')
+HISTORICAL_TEXTS_DESCRIPTION = (
+    "Digitized library and archival materials that carry text — books, "
+    "manuscripts, letters, documents, catalog cards, newspapers, maps, "
+    "printed ephemera: alt text, description, transcription as written, an "
+    "English translation of any text not in English, and cataloging notes. "
+    "Formerly \"Archival\": v1.5 continued its numbering and added the "
+    "subject rule, quotation as written, the handwritten ampersand, a fixed "
+    "Object type list, a Historical language line and rules about people; "
+    "v1.6 translates all text not in English, labeled machine-generated and "
+    "not verified.")
+# Each factory prompt text, byte for byte, and the version it is. Since
+# 1.17.0 a profile stores its own version; this table gives one to a profile
+# saved before then whose prompt is one of these texts.
+FACTORY_PROMPT_VERSIONS = {
+    ARCHIVAL_PROMPT_V12: "1.2",
+    ARCHIVAL_PROMPT: "1.3",
+    HISTORICAL_TEXTS_PROMPT_V15: "1.5",
+    HISTORICAL_TEXTS_PROMPT: "1.6",
+}
+
+# A prompt version is numbers separated by dots ("1.4", "5.1", "2").
+VERSION_RE = re.compile(r"^[0-9]{1,4}(?:[.][0-9]{1,4}){0,3}$")
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def prompt_fingerprint(prompt) -> str:
+    """The SHA-256 of a prompt, byte for byte: stored beside a profile's
+    version so a later edit under the same version can be told (1.17.0)."""
+    return hashlib.sha256(str(prompt or "").encode("utf-8")).hexdigest()
+
+
+def prompt_version(profile) -> str:
+    """The version a profile states for its prompt, or "" (1.17.0: a stored
+    field; a profile without one gets the factory version of its text)."""
+    profile = profile or {}
+    if "version" in profile:
+        return str(profile.get("version") or "").strip()
+    return FACTORY_PROMPT_VERSIONS.get(str(profile.get("prompt", "")), "")
+
+
+def prompt_edited(profile) -> bool:
+    """True when the prompt has changed since its version was given to it:
+    the stored fingerprint no longer matches the prompt (1.17.0)."""
+    profile = profile or {}
+    sha = str(profile.get("prompt_sha") or "")
+    return bool(prompt_version(profile) and sha
+                and sha != prompt_fingerprint(profile.get("prompt", "")))
+
+
+def profile_label(profile) -> str:
+    """The profile's name as the sidecar, the Summary and the start line
+    give it: with "(prompt vN)" when it has a version its name does not
+    already end with, and "(prompt vN, edited)" once the prompt has changed
+    under that version — a label never claims a version the text no longer
+    is (1.16.0; stored versions 1.17.0)."""
+    name = str((profile or {}).get("name", "")).strip()
+    version = prompt_version(profile)
+    if not version:
+        return name
+    if prompt_edited(profile):
+        return "{} (prompt v{}, edited)".format(name, version)
+    if name.lower().endswith("v" + version.lower()):
+        return name
+    return "{} (prompt v{})".format(name, version)
+
+
+def profiles_edited(cfg) -> list:
+    """The names of the profiles whose prompt changed under their version,
+    for the page (1.17.0)."""
+    return [p.get("name", "") for p in (cfg or {}).get("profiles", [])
+            if isinstance(p, dict) and prompt_edited(p)]
+
+
 FACTORY_PROFILES = [
     {
-        "name": "Archival",
-        "description": ("Full archival record: alt text, prose description, "
-                        "layout-preserving transcription with translations, "
-                        "and cataloguing notes. Built for scanned books, "
-                        "manuscripts, and catalogue cards."),
-        "prompt": ARCHIVAL_PROMPT,
+        "name": HISTORICAL_TEXTS_NAME,
+        "description": HISTORICAL_TEXTS_DESCRIPTION,
+        "prompt": HISTORICAL_TEXTS_PROMPT,
         "max_alt_chars": 125,
+        "version": "1.6",
+        "prompt_sha": prompt_fingerprint(HISTORICAL_TEXTS_PROMPT),
     },
     {
         "name": "Alt text only",
@@ -416,6 +792,8 @@ FACTORY_PROFILES = [
             "that text into the description. Do not invent detail that is "
             "not visible."),
         "max_alt_chars": 125,
+        "version": "",
+        "prompt_sha": "",
     },
 ]
 
@@ -464,7 +842,7 @@ def parse_reply_limit(raw):
     return limit, ""
 
 DEFAULT_PROFILE_CONFIG = {"profiles": FACTORY_PROFILES,
-                          "default": "Archival"}
+                          "default": HISTORICAL_TEXTS_NAME}
 
 
 def profile_path() -> Path:
@@ -474,14 +852,16 @@ def profile_path() -> Path:
 
 
 # One-shot notice for the page: set when a saved Archival prompt was found
-# to be customised and therefore left alone. Read (and cleared) by
+# to be customised and therefore left alone (1.16.0: Historical Texts is
+# added beside it). Read (and cleared) by
 # GET /api/profiles, so the user is told once rather than at every poll.
 _NOTICE_LOCK = threading.Lock()
 PROMPT_NOTICE = ""
 STALE_PROMPT_NOTICE = (
-    "Your Archival prompt predates v1.3. The factory prompt now asks the "
-    "model to declare zones it did not transcribe — open Manage profiles "
-    "to compare.")
+    "Your Archival profile's prompt had been edited, so it was kept as it "
+    "is. The factory profile is now Historical Texts (prompt v{}, formerly "
+    "Archival), added beside it — open Manage profiles to compare."
+    .format(FACTORY_PROFILES[0]["version"]))
 
 
 def take_prompt_notice() -> str:
@@ -515,7 +895,9 @@ def backfill_profiles(cfg, migrate=False) -> dict:
     if not isinstance(raw, list) or not raw:
         return {"profiles": [dict(p) for p in FACTORY_PROFILES],
                 "default": DEFAULT_PROFILE_CONFIG["default"]}
-    upgraded, stale = [], []
+    upgraded, stale, refreshed = [], [], []
+    present = [str(p.get("name", "")).strip() for p in raw
+               if isinstance(p, dict)]
     for p in raw:
         if not isinstance(p, dict):
             continue
@@ -525,28 +907,64 @@ def backfill_profiles(cfg, migrate=False) -> dict:
             budget = 125
         prompt = str(p.get("prompt", ""))
         name = str(p.get("name", "")).strip()
-        # The factory Archival prompt, and ONLY the factory Archival prompt,
-        # is upgraded in place. The comparison is byte-exact: anything the
-        # user has touched — including by a single space — is left alone and
-        # raises a notice instead, because a customised prompt is work.
-        if migrate and name == "Archival" and prompt == ARCHIVAL_PROMPT_V12:
-            prompt = ARCHIVAL_PROMPT
+        description = str(p.get("description", "")).strip()
+        version = prompt_version(p)
+        sha = str(p.get("prompt_sha") or "").strip().lower()
+        # The factory Archival profile, and ONLY the factory Archival text
+        # (v1.2 or v1.3), becomes Historical Texts (1.16.0). The comparison
+        # is byte-exact: anything the user has touched — including by a
+        # single space — is left alone and raises a notice instead, because
+        # a customised prompt is work.
+        if (migrate and name == ARCHIVAL_NAME
+                and prompt in (ARCHIVAL_PROMPT, ARCHIVAL_PROMPT_V12)):
             upgraded.append(name)
-        elif (migrate and name == "Archival"
-                and prompt not in (ARCHIVAL_PROMPT, ARCHIVAL_PROMPT_V12)):
+            if HISTORICAL_TEXTS_NAME in present:
+                continue            # already there: the old copy goes
+            name, description, prompt = (HISTORICAL_TEXTS_NAME,
+                                         HISTORICAL_TEXTS_DESCRIPTION,
+                                         HISTORICAL_TEXTS_PROMPT)
+            version, sha = FACTORY_PROFILES[0]["version"], ""
+        elif (migrate and name == HISTORICAL_TEXTS_NAME
+              and prompt == HISTORICAL_TEXTS_PROMPT_V15):
+            # 1.18.0: an untouched factory v1.5 becomes the current factory
+            # text; an edited one is left alone, and its label says edited.
+            refreshed.append(name)
+            description, prompt = (HISTORICAL_TEXTS_DESCRIPTION,
+                                   HISTORICAL_TEXTS_PROMPT)
+            version, sha = FACTORY_PROFILES[0]["version"], ""
+        elif migrate and name == ARCHIVAL_NAME:
             stale.append(name)
+        # A version given without a fingerprint is given to the prompt as it
+        # stands now (a new version from the page, or a file written by
+        # hand); no version, no fingerprint (1.17.0).
+        if version and not sha:
+            sha = prompt_fingerprint(prompt)
+        if not version:
+            sha = ""
         out["profiles"].append({
             "name": name,
-            "description": str(p.get("description", "")).strip(),
+            "description": description,
             "prompt": prompt,
             "max_alt_chars": budget,
+            "version": version,
+            "prompt_sha": sha,
         })
     names = [p["name"] for p in out["profiles"]]
+    added = False
+    if migrate and stale and HISTORICAL_TEXTS_NAME not in names:
+        out["profiles"].append(dict(FACTORY_PROFILES[0]))
+        names.append(HISTORICAL_TEXTS_NAME)
+        added = True
+    if migrate and upgraded and default == ARCHIVAL_NAME:
+        default = HISTORICAL_TEXTS_NAME
     out["default"] = default if default in names else (names[0] if names
                                                        else "")
     if migrate:
         out["_upgraded"] = upgraded
-        out["_stale"] = stale
+        out["_refreshed"] = refreshed
+        # Said (saved, logged, the notice) only on the pass that adds
+        # Historical Texts beside an edited Archival, not at every launch.
+        out["_stale"] = stale if added else []
     return out
 
 
@@ -558,19 +976,30 @@ def load_profiles() -> dict:
     cfg = backfill_profiles(raw, migrate=True)
     upgraded = cfg.pop("_upgraded", [])
     stale = cfg.pop("_stale", [])
+    refreshed = cfg.pop("_refreshed", [])
     if raw is None:                     # first run — seed the file
         try:
             save_profiles(cfg)
         except OSError:
             pass
-    elif upgraded:
+    elif upgraded or stale or refreshed:
+        current = FACTORY_PROFILES[0]["version"]
         try:
             save_profiles(cfg)
-            log("Factory prompt updated to v1.3 for the untouched "
-                "'{}' profile (it now asks the model to declare zones it "
-                "did not transcribe).".format("', '".join(upgraded)))
+            if upgraded:
+                log("The unmodified factory profile 'Archival' is now "
+                    "'Historical Texts' (prompt v{}, formerly Archival)."
+                    .format(current))
+            if refreshed:
+                log("The unmodified factory profile 'Historical Texts' now "
+                    "has prompt v{} (it translates all text that is not in "
+                    "English).".format(current))
+            if stale:
+                log("Your edited 'Archival' profile was kept; the factory "
+                    "profile 'Historical Texts' (prompt v{}) was added "
+                    "beside it.".format(current))
         except OSError as e:
-            log("NOTE: could not save the updated factory prompt: "
+            log("NOTE: could not save the updated factory profiles: "
                 "{}".format(e))
     if stale:
         _set_prompt_notice(STALE_PROMPT_NOTICE)
@@ -616,6 +1045,14 @@ def validate_profiles(cfg) -> str:
         if not 40 <= budget <= 500:
             return ("Profile '{}': alt-text limit must be between 40 and "
                     "500 characters.".format(name))
+        version = str(p.get("version") or "").strip()
+        if version and not VERSION_RE.match(version):
+            return ("Profile '{}': the prompt version must be numbers "
+                    "separated by dots, such as 1.4 — or left blank."
+                    .format(name))
+        sha = str(p.get("prompt_sha") or "")
+        if sha and not _SHA_RE.match(sha):
+            return "Profile '{}': bad prompt fingerprint.".format(name)
     default = str(cfg.get("default", "")).strip()
     if default and default not in [str(p.get("name", "")).strip()
                                    for p in cfg["profiles"]]:
@@ -640,7 +1077,7 @@ def find_profile(cfg: dict, name: str):
 # ---------------------------------------------------------------------------
 AI_CONFIG_PATH = None       # set in main(); guarded for test imports
 AI_KINDS = ("gemini", "openai", "anthropic")
-DEFAULT_AI_CONFIG = {"endpoints": [], "default": ""}
+DEFAULT_AI_CONFIG = {"endpoints": [], "default": "", "fallback": ""}
 
 
 def resolve_ai_config_path(session, session_file) -> Path:
@@ -697,6 +1134,11 @@ def backfill_ai_config(cfg: dict) -> dict:
     out["default"] = str(out.get("default", "")).strip()
     if out["default"] and out["default"] not in [e["name"] for e in eps]:
         out["default"] = ""
+    # 1.15.0: the default fallback, set beside the default in Settings.
+    out["fallback"] = str(out.get("fallback", "")).strip()
+    if (out["fallback"] not in [e["name"] for e in eps]
+            or out["fallback"] == out["default"]):
+        out["fallback"] = ""
     return out
 
 
@@ -1335,33 +1777,52 @@ def ai_generate_with_retry(ep, prompt, image_bytes, image_mime,
 # payloads, so anything in a scanning format (TIFF/BMP) or over the size
 # budget is re-encoded through PyMuPDF. Returns (bytes, mime, note).
 # ---------------------------------------------------------------------------
+def _pixel_size(fitz, path):
+    """(width, height, pixels per point) of an image file as it is shown.
+
+    PyMuPDF opens an image file as a one-page document whose page is in
+    points — the pixels times 72 over the image's resolution — so a 300 dpi
+    scan's page is under a quarter of its pixels. The pixels come from the
+    image itself; the page says which way up it is shown (1.14.3)."""
+    pix = fitz.Pixmap(path)
+    px_long = max(pix.width, pix.height)
+    pix = None
+    doc = fitz.open(path)
+    try:
+        r = doc[0].rect
+    finally:
+        doc.close()
+    pt_long = max(r.width, r.height)
+    if not px_long or not pt_long:
+        raise ValueError("the image has no size")
+    k = px_long / pt_long
+    return int(round(r.width * k)), int(round(r.height * k)), k
+
+
 def image_dimensions(path):
-    """(width, height) or (0, 0) when they cannot be read."""
+    """(width, height) in pixels, or (0, 0) when they cannot be read."""
     try:
         import fitz
     except ImportError:
         return 0, 0
     try:
-        doc = fitz.open(path)
-        try:
-            r = doc[0].rect
-            return int(r.width), int(r.height)
-        finally:
-            doc.close()
+        w, h, _k = _pixel_size(fitz, path)
+        return w, h
     except Exception:
         return 0, 0
 
 
 def reencode_image(path, max_dim):
-    """Downscale/convert via PyMuPDF. Returns (jpeg_or_png_bytes, mime)."""
+    """Downscale/convert via PyMuPDF, measured in pixels (1.14.3).
+    Returns (jpeg_or_png_bytes, mime, (width, height) sent)."""
     import fitz
+    w, h, k = _pixel_size(fitz, path)
+    longest = max(w, h)
+    scale = min(1.0, float(max_dim) / longest) if max_dim > 0 else 1.0
     doc = fitz.open(path)
     try:
-        page = doc[0]
-        rect = page.rect
-        longest = max(rect.width, rect.height) or 1
-        scale = min(1.0, float(max_dim) / longest)
-        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
+        zoom = k * scale
+        pix = doc[0].get_pixmap(matrix=fitz.Matrix(zoom, zoom))
     finally:
         doc.close()
     # JPEG cannot carry alpha, and CMYK needs converting to RGB first.
@@ -1372,10 +1833,31 @@ def reencode_image(path, max_dim):
             pix = fitz.Pixmap(fitz.csRGB, pix)
     except Exception:
         pass
+    sent = (pix.width, pix.height)
     try:
-        return pix.tobytes("jpeg", jpg_quality=JPEG_QUALITY), "image/jpeg"
+        return (pix.tobytes("jpeg", jpg_quality=JPEG_QUALITY), "image/jpeg",
+                sent)
     except (TypeError, ValueError, RuntimeError):
-        return pix.tobytes("png"), "image/png"
+        return pix.tobytes("png"), "image/png", sent
+
+
+def reencode_note(ext, size, sent):
+    """What was sent, in pixels (1.14.3): a converted file, a downscaled
+    one, or one re-encoded only to fit the send limit."""
+    sent_txt = "{}×{} px".format(*sent)
+    known = size[0] > 0 and size[1] > 0
+    smaller = known and max(sent) < max(size)
+    if ext in CONVERT_EXTS:
+        note = "converted from {}, sent at {}".format(
+            ext.lstrip(".").upper(), sent_txt)
+        if smaller:
+            note += " (the image is {}×{} px)".format(*size)
+        return note
+    if smaller:
+        return "downscaled from {}×{} to {}".format(size[0], size[1],
+                                                     sent_txt)
+    return "re-encoded at {} to fit the {:.1f} MB send limit".format(
+        sent_txt, MAX_SEND_BYTES / 1e6)
 
 
 def prepare_image(path, max_dim, have_pymupdf):
@@ -1402,16 +1884,14 @@ def prepare_image(path, max_dim, have_pymupdf):
             "is not installed to downscale it".format(
                 len(raw) / 1e6, MAX_SEND_BYTES / 1e6))
     try:
-        data, mime = reencode_image(path, max_dim)
+        data, mime, sent = reencode_image(path, max_dim)
     except Exception as e:
         raise FileError("Could not re-encode the image ({}: {})".format(
             e.__class__.__name__, e))
     if len(data) > MAX_SEND_BYTES * 1.5:
         raise FileError("Image is still {:.1f} MB after downscaling — lower "
                         "the maximum dimension".format(len(data) / 1e6))
-    note = "converted from {}".format(ext.lstrip(".").upper()) \
-        if ext in CONVERT_EXTS else "downscaled to {} px".format(max_dim)
-    return data, mime, note
+    return data, mime, reencode_note(ext, (w, h), sent)
 
 
 # ---------------------------------------------------------------------------
@@ -1424,7 +1904,7 @@ _ARTIFACT_RE = re.compile(r"^DC_[A-Za-z]+_?.*\.(xlsx|txt|xml)$", re.I)
 
 # A DC context slug: lowercase, no spaces. Used to decide whether a folder
 # name is safe to record as a Context ID — digitization folders are commonly
-# named for the structure they came from (photo-gallery19/), but an ordinary
+# named for the structure they came from (its slug), but an ordinary
 # folder of photos ("Scans May 2026") must not be mistaken for one.
 _CTX_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,60}$")
 # Article ID as written by the download tools: an explicit _article_NNNN, or
@@ -1488,9 +1968,7 @@ def _entry(path, rel, meta=None):
 # <visibility>_..., so a file carries its visibility even where its report
 # is not at hand: a copy in a plain folder, or a run whose reports were
 # saved to a folder of their own. Its access (an embargo) is in the report
-# only, so such a file reads "access not recorded" and the AI gate holds it
-# back unless the run's override is on. Duplicated verbatim in both AI
-# modules and held to agreement by ast.
+# only. Duplicated verbatim in both AI modules and held to agreement by ast.
 # <kind> is primary, native, coverletter or supp<N>: a supplemental file's
 # kind carries its number, so digits are allowed after the first letter.
 _DL_NAME_RE = re.compile(
@@ -1565,44 +2043,13 @@ def external_reports(reports, run):
 
 def reported_note(entries):
     """The log line saying how many queued files a downloader report
-    describes, and what the AI gate does with the rest."""
+    describes (each file's record: Context ID, Article ID, title)."""
     n = sum(1 for e in entries if e.get("reported"))
     rest = len(entries) - n
     if not rest:
         return "Downloader reports describe all {} file(s).".format(n)
     return ("Downloader reports describe {} of {} file(s); the other {} "
-            "carry no access record, so the AI gate holds them back unless "
-            "the override is on.".format(n, len(entries), rest))
-
-
-# ---- AI gate ----------------------------------------------------------------
-# A file goes to an AI endpoint only when the Batch File Downloader's report
-# says it is public (Visibility public, Access open or n/a), unless the run's
-# override is on. A file with no downloader record carries no visibility; it
-# is sent, and its row says so. The report's AI Gate column says what this
-# decided for each file. Duplicated verbatim in both AI modules and held to
-# agreement by ast.
-AI_GATE_PUBLIC = "public"
-AI_GATE_UNKNOWN = "visibility not known"
-_AI_GATE_OPEN = ("open", "n/a")
-
-
-def ai_gate(entry, override=False):
-    """(allowed, label) for one queued file; the label is its AI Gate."""
-    if not entry.get("record"):
-        return True, AI_GATE_UNKNOWN
-    vis = str(entry.get("visibility") or "").strip().lower()
-    acc = str(entry.get("access") or "").strip().lower()
-    if vis == "public" and acc in _AI_GATE_OPEN:
-        return True, AI_GATE_PUBLIC
-    why = []
-    if vis != "public":
-        why.append(vis or "visibility not recorded")
-    if acc not in _AI_GATE_OPEN:
-        why.append("access " + acc if acc else "access not recorded")
-    if override:
-        return True, "sent under override ({})".format(", ".join(why))
-    return False, "{} — not sent".format(", ".join(why))
+            "are not described by any report.".format(n, len(entries), rest))
 
 
 # Extensions that legitimately sit alongside images in a digitization
@@ -1757,8 +2204,7 @@ def scan_run_folder(folder: str, reports: str = ""):
                         or external.get(fname) or {})
             meta["reported"] = fname in meta_by_name or fname in external
             # A file in a downloader run comes from a record even when its
-            # report is elsewhere or missing: the gate holds it back until
-            # a report says it is public.
+            # report is elsewhere or missing.
             meta["record"] = True
             meta["ctx"] = sub
             if not meta.get("article"):
@@ -1857,7 +2303,8 @@ def record_section(record, check, has_reading) -> str:
 
 
 def build_sidecar(entry, sections, ep, profile_name, generated,
-                  served=None, record=None, check=None, notice=None):
+                  served=None, record=None, check=None, notice=None,
+                  fallback=""):
     """Full sidecar text: provenance header, the accessibility notice, the
     canonical section blocks, and the RECORD block after a record check."""
     bar = "=" * LINE_WIDTH
@@ -1872,6 +2319,11 @@ def build_sidecar(entry, sections, ep, profile_name, generated,
         # 1.9.0: what the provider says answered, which is not always
         # what was asked for (see served_model).
         "Served by:     {}".format(served or "not named by the provider"),
+    ]
+    if fallback:
+        # 1.15.0: this endpoint answered because the run's endpoint did not.
+        head.append("Fallback:      {}".format(fallback))
+    head += [
         "Profile:       {}".format(profile_name),
     ]
     if entry.get("ctx"):
@@ -2144,6 +2596,12 @@ def record_for(entry, records):
 RECORD_CHECK_MODES = ("doubts", "all")
 RECORD_VERDICTS = ("settled", "partly", "no help", "agrees", "conflict")
 _VERDICT_RE = re.compile(r"^\s*Verdict\s*:\s*(.*?)\s*$", re.I | re.M)
+# The record's date fields, by their labels in RECORD_FIELDS (1.12.5): the
+# only places a date may come from. A creator named for a school year is a
+# name; a live check read a date out of one.
+RECORD_DATE_LABELS = ("Publication date (record)", "Date range (record)",
+                      "Approximate date", "Birth date (record)",
+                      "Death date (record)")
 RECORD_CHECK_PROMPT = """\
 Role: You are an archivist checking a draft text equivalent of the attached \
 image against the repository's catalog record for the same item.
@@ -2201,18 +2659,37 @@ has it. Never alter what the image shows to fit the record.
 reading, give the verdict conflict, and say what differs.
 - Write a name, place or date from the record exactly as the record gives \
 it, and only where nothing in the image contradicts it.
-- Do not take the record's terms for anyone's race, ethnicity, religion or \
-social class into your own words; the record is quoted as written elsewhere \
-in the text equivalent.
-- Name a person from the record only in the role the record gives them. A \
-creator is whom the record credits, not necessarily whoever took the \
-photograph.
+- Take a date only from the record's date fields (__DATELABELS__). A \
+title, a creator's name, a collection's name and keywords are not dates: \
+a group or class named for a year is a name, and gives no date for the \
+image.
+- Do not describe anyone's race, ethnicity, religion or social class in \
+your own words. When the record's title carries such a label (an album's \
+caption as catalogued, for example), the DESCRIPTION quotes the whole \
+title exactly as the record gives it, once, in a sentence that names it \
+as the record's title (for example: The record's title reads "..."). \
+Never put the record's label in the ALT TEXT.
+- Name a person or group from the record only in the role the record \
+gives them. Of a creator, say only that the record lists them as creator \
+(for example: The record lists ... as creator). Do not write that a \
+creator took, made, photographed or compiled the image, or that it is \
+credited to them; a creator is whom the record credits, not necessarily \
+whoever took the photograph.
 - In the ALT TEXT and DESCRIPTION, take only names, places and dates from \
 the record. Do not quote or repeat the record's title or other wording \
-there; the record is quoted as written in its own section. Text that is \
-in the image itself may be quoted as the draft quotes it.
-- Use only the image and the record, not what you may know about the people \
-or places from elsewhere."""
+there, apart from the one quotation of its title asked for above; the \
+record is quoted as written in its own section. Text that is in the image \
+itself is quoted only as the draft quotes it, letter for letter, even \
+where the record spells it differently. Where a word of that text is spelled differently in the \
+record, and the draft neither marks it [?] nor names it as uncertain, \
+keep the image's spelling and write [sic] right after that word (for \
+example: Smyth [sic]); give the record's spelling in the AGREEMENT.
+- Use only the image and the record, not what you may know from elsewhere: \
+not about the people, places or events, and not about when a design, \
+product, building, vehicle or style first appeared. Do not date the image \
+from what it shows; a date comes only from the record's date fields or from \
+text in the image.""".replace("__DATELABELS__",
+                                     ", ".join(RECORD_DATE_LABELS))
 _READING_RE = re.compile(r"^\s*Reading\s*:", re.I)
 
 
@@ -2229,10 +2706,41 @@ def _without_marks(text) -> str:
 
 
 _QUOTED_RE = re.compile(r'["\u201c]([^"\u201d]{8,})["\u201d]')
+_SIC_RE = re.compile(r"\s*\[sic\]", re.I)
+
+
+def _without_sic(text) -> str:
+    """`text` with every [sic] mark taken out (1.14.0): the mark is the
+    reply's, not the image's or the record's."""
+    return _SIC_RE.sub("", text or "")
 
 
 def _plain(text) -> str:
     return " ".join(re.sub(r"[^0-9a-z]+", " ", (text or "").lower()).split())
+
+
+# The block Historical Texts v1.6 adds at the end of the TRANSCRIPTION
+# section (1.18.1): from its label to the end of the section, the model's
+# English translation of the text above it, not text the image shows.
+TRANSLATION_LABEL_RE = re.compile(r"^\[English translation\b[^\]\n]*\][ \t]*$",
+                                  re.M)
+
+
+def split_translation(transcription):
+    """(the image's text, the translation block): the TRANSCRIPTION section
+    split at the translation's label, which v1.6 puts last; with no label,
+    the whole section and "" (1.18.1)."""
+    text = transcription or ""
+    m = TRANSLATION_LABEL_RE.search(text)
+    if not m:
+        return text, ""
+    return text[:m.start()].rstrip("\n"), text[m.start():]
+
+
+def image_text(transcription) -> str:
+    """The TRANSCRIPTION section without its translation block: what the
+    image shows, for every check that compares a quotation with it."""
+    return split_translation(transcription)[0]
 
 
 def quoted_record_wording(sections, record) -> list:
@@ -2242,15 +2750,368 @@ def quoted_record_wording(sections, record) -> list:
     the row, never rewritten."""
     if not record:
         return []
-    shown = _plain(sections.get("TRANSCRIPTION"))
+    shown = _plain(image_text(sections.get("TRANSCRIPTION")))
     values = [_plain(v) for _label, v in record.get("fields", [])]
-    found = []
+    title = " ".join(_plain(v) for label, v in record.get("fields", [])
+                     if label == "Record title")
+    found, allowed = [], False
     for name in ("ALT TEXT", "DESCRIPTION"):
-        for m in _QUOTED_RE.finditer(sections.get(name) or ""):
-            q = _plain(m.group(1))
+        text = sections.get(name) or ""
+        for m in _QUOTED_RE.finditer(text):
+            q = _plain(_without_sic(m.group(1)))
+            if (not allowed and name == "DESCRIPTION" and q and q == title
+                    and names_record_title(text, m.start())):
+                # The one quotation the prompt allows (1.12.5): the whole
+                # title, in the description, named as the record's title.
+                allowed = True
+                continue
             if (q and q not in shown and any(q in v for v in values)
                     and q not in found):
                 found.append(q)
+    return found
+
+
+_RECORD_TITLE_RE = re.compile(r"\brecord(?:'|\u2019)s\s+title\b", re.I)
+
+
+def names_record_title(text, at) -> bool:
+    """True when the sentence that leads up to position `at` names the
+    record's title ("The record's title reads ...")."""
+    start = max(text.rfind(c, 0, at) for c in ".!?\n") + 1
+    return bool(_RECORD_TITLE_RE.search(text[start:at]))
+
+
+# The transcription's bracketed notes describe the image ("[Sign above
+# entrance]", "[obscured]"); [?] and [sic] are marks on a word (1.14.4).
+_NOTE_RE = re.compile(r"\[[^\[\]\n]*\]")
+_MARK_ONLY_RE = re.compile(r"\[(?:\?|sic)\]\Z", re.I)
+# How alike a quoted word and the transcription's word must be for the one
+# to read as the other respelled (difflib's ratio): "Smith" / "Smyth" 0.8,
+# "Barber" / "Barbr" 0.91; "Grand" / "Fresh" 0.2 is another word.
+RESPELLING_LIKENESS = 0.6
+
+
+def _letters(text) -> str:
+    """Letters and digits only, lower case, run together."""
+    return re.sub(r"[^0-9a-z]+", "", (text or "").lower())
+
+
+def _shown_words(trans):
+    """The transcription's own words (1.14.4): (words, matches, partial,
+    letters). Words inside a bracketed note are not the image's text and are
+    left out; a word that touches a note ("m[obscured]alidades") is partial —
+    part of it could not be read — and is never taken as a respelling.
+    letters is the transcription's letters and digits run together, notes
+    left out, so a word split across lines ("MIDNIG / HT") or spaced out
+    letter by letter ("F·R·E·S·H") still reads whole."""
+    trans = trans or ""
+    notes = [(m.start(), m.end(), not _MARK_ONLY_RE.match(m.group(0)))
+             for m in _NOTE_RE.finditer(trans)]
+    words, matches, partial = [], [], []
+    for m in _SHOWN_WORD_RE.finditer(trans):
+        if any(a <= m.start() < b for a, b, _note in notes):
+            continue
+        words.append(m.group(0).lower())
+        matches.append(m)
+        partial.append(any(note and (b == m.start() or a == m.end())
+                           for a, b, note in notes))
+    return words, matches, partial, _letters(_NOTE_RE.sub("", trans))
+
+
+def _alike(quoted, shown) -> bool:
+    return (difflib.SequenceMatcher(None, quoted, shown).ratio()
+            >= RESPELLING_LIKENESS)
+
+
+def _respelling(words, shown):
+    """(i, changed) when the quoted words are a run of the transcription's
+    words from position i with the words at the positions in changed
+    respelled; None when they are the image's text as written, or not a
+    respelling of it (1.14.4). As written: their letters, spaces and
+    punctuation aside, occur in the transcription's. Respelled: at most
+    min(2, n // 3) words differ, each like the transcription's word
+    (RESPELLING_LIKENESS) and none touching a bracketed note. Under three
+    words, nothing may differ, so a short quotation is never a respelling."""
+    tw, _matches, partial, letters = shown
+    n = len(words)
+    if not n or _letters("".join(words)) in letters:
+        return None
+    for i in range(len(tw) - n + 1):
+        changed = [j for j in range(n) if words[j] != tw[i + j]]
+        if (1 <= len(changed) <= min(2, n // 3)
+                and all(not partial[i + j] and _alike(words[j], tw[i + j])
+                        for j in changed)):
+            return i, changed
+    return None
+
+
+def respelled_quotes(merged) -> list:
+    """Quotations in the alt text and description that read like a run of
+    the image's text with a word or two respelled: the image's text given
+    in another spelling, most often the record's (1.12.6; the rule is
+    _respelling(), 1.14.4). The description's one quotation named as the
+    record's title is the record's wording, not the image's, and is left
+    out. Each entry is (quoted, changes), changes as "shown -> quoted" word
+    pairs. Reported on the row, never rewritten."""
+    shown = _shown_words(image_text(merged.get("TRANSCRIPTION")))
+    found = []
+    for name in ("ALT TEXT", "DESCRIPTION"):
+        text = merged.get(name) or ""
+        for m in _QUOTED_RE.finditer(text):
+            words = _plain(_without_sic(m.group(1))).split()
+            q = " ".join(words)
+            if (q in [f[0] for f in found]
+                    or (name == "DESCRIPTION"
+                        and names_record_title(text, m.start()))):
+                continue
+            hit = _respelling(words, shown)
+            if hit:
+                i, changed = hit
+                found.append((q, ", ".join(
+                    "{} -> {}".format(shown[0][i + j], words[j])
+                    for j in changed)))
+    return found
+
+
+_QUOTE_WORD_RE = re.compile(r"\[sic\]|[0-9A-Za-z]+", re.I)
+_SHOWN_WORD_RE = re.compile(r"[0-9A-Za-z]+")
+
+
+def restore_image_spelling(merged):
+    """(merged, restored): each quotation in the alt text and description
+    that respelled_quotes() would report has the transcription's words put
+    back where it changed them, with [sic] after a restored word unless the
+    transcription marks it [?] or the quotation already has [sic] there
+    (1.14.1; only where _respelling() finds a respelling, 1.14.4). The
+    description's quotation named as the record's title is left alone.
+    restored lists the changes as "quoted -> shown" pairs."""
+    trans = image_text(merged.get("TRANSCRIPTION"))
+    shown = _shown_words(trans)
+    tw, src = shown[0], shown[1]
+    out, restored = dict(merged), []
+    for name in ("ALT TEXT", "DESCRIPTION"):
+        text = out.get(name)
+        if not text:
+            continue
+        edits = []
+        for m in _QUOTED_RE.finditer(text):
+            if name == "DESCRIPTION" and names_record_title(text, m.start()):
+                continue
+            inner = m.group(1)
+            toks = [t for t in _QUOTE_WORD_RE.finditer(inner)
+                    if t.group(0).lower() != "[sic]"]
+            words = [t.group(0).lower() for t in toks]
+            hit = _respelling(words, shown)
+            if not hit:
+                continue
+            i, changed = hit
+            new, pairs = inner, []
+            for j in reversed(changed):
+                t, w = toks[j], src[i + j]
+                sure = not re.match(r"\s*\[\?\]", trans[w.end():])
+                marked = re.match(r"\s*\[sic\]", inner[t.end():], re.I)
+                new = (new[:t.start()] + w.group(0)
+                       + (" [sic]" if sure and not marked else "")
+                       + new[t.end():])
+                pairs.append("{} -> {}".format(words[j], tw[i + j]))
+            edits.append((m.start(1), m.end(1), new))
+            restored.append(", ".join(reversed(pairs)))
+        for start, end, new in reversed(edits):
+            text = text[:start] + new + text[end:]
+        out[name] = text
+    return out, restored
+
+
+def _cased(word, text):
+    """`word` as `text` writes it: the first whole-word match, case aside."""
+    m = re.search(r"(?<![0-9A-Za-z])" + re.escape(word) + r"(?![0-9A-Za-z])",
+                  text or "", re.I)
+    return m.group(0) if m else word
+
+
+def kept_spellings(restored, before, after) -> list:
+    """[(quoted, shown)] from restore_image_spelling()'s list: each word the
+    reply quoted, as it quoted it, and the image's word put back, as the
+    transcription writes it (1.14.2)."""
+    src = " ".join(before.get(n) or "" for n in ("ALT TEXT", "DESCRIPTION"))
+    trans = after.get("TRANSCRIPTION") or ""
+    out = []
+    for changes in restored:
+        for pair in changes.split(", "):
+            quoted, _sep, shown = pair.partition(" -> ")
+            got = (_cased(quoted, src), _cased(shown, trans))
+            if shown and got not in out:
+                out.append(got)
+    return out
+
+
+KEPT_WORDS = ('the image reads "{shown}" where the record check quoted '
+              '"{quoted}"; the image\'s spelling is quoted')
+
+
+def note_kept_spellings(merged, kept):
+    """The Uncertain line once the image's spelling was put back (1.14.2):
+    a line that said there was no doubt (often "None; the record settled
+    it") is replaced by the words kept, and any other line keeps its doubts
+    with the words kept after them; with no line, one is written."""
+    words = "; ".join(KEPT_WORDS.format(quoted=q, shown=w) for q, w in kept)
+    if not words:
+        return merged
+    out = dict(merged)
+    notes_text = merged.get("NOTES") or ""
+    m = _UNCERTAIN_RE.search(notes_text)
+    if not m:
+        out["NOTES"] = (notes_text.rstrip() + "\n" if notes_text.strip()
+                        else "") + "Uncertain: " + words[0].upper() + \
+            words[1:] + "."
+        return out
+    said = uncertain_said(m.group(1))
+    if not said or _NO_DOUBT_RE.match(said):
+        line = "Uncertain: " + words[0].upper() + words[1:] + "."
+    else:
+        line = "Uncertain: " + said.rstrip(" .;") + "; " + words + "."
+    out["NOTES"] = notes_text[:m.start()] + line + notes_text[m.end():]
+    return out
+
+
+def kept_said(said, kept):
+    """The Agreement once the image's spelling was put back (1.14.2): what
+    the module did, before the record check's own words, which may still
+    say the record settled the word."""
+    done = "; ".join('"{}" (the record check quoted "{}")'.format(w, q)
+                     for q, w in kept)
+    return ("The image's spelling was kept where the record check quoted "
+            "it otherwise: {}. The record check's own words follow. {}"
+            .format(done, said)).strip()
+
+
+def record_spells(record, words) -> bool:
+    """True when a field of the record holds one of `words` as a word."""
+    values = [_plain(v) for _label, v in (record or {}).get("fields", [])]
+    return any(re.search(r"(?<![0-9a-z])" + re.escape(_plain(w)) +
+                         r"(?![0-9a-z])", v)
+               for w in words if _plain(w) for v in values)
+
+
+_SIC_AFTER_RE = re.compile(r"([^\s\[\]]+)\s*\[sic\]", re.I)
+
+
+def sic_not_in_image(merged) -> list:
+    """Words in the alt text and description marked [sic] that the
+    transcription does not have (1.14.0): [sic] belongs after the image's
+    own spelling, never after the record's. Reported, never rewritten."""
+    shown = set(_plain(image_text(merged.get("TRANSCRIPTION"))).split())
+    found = []
+    for name in ("ALT TEXT", "DESCRIPTION"):
+        for m in _SIC_AFTER_RE.finditer(merged.get(name) or ""):
+            word = _plain(m.group(1))
+            if word and word not in shown and word not in found:
+                found.append(word)
+    return found
+
+
+_YEAR_RE = re.compile(r"(?<![0-9])(1[5-9][0-9]{2}|20[0-9]{2})(?![0-9])")
+_SHORT_RANGE_RE = re.compile(
+    r"(?<![0-9])(1[5-9]|20)([0-9]{2})\s*[-\u2013\u2014/]\s*([0-9]{2})(?![0-9])")
+
+
+def years_in(text) -> set:
+    """Four-digit years in `text`, with the second year of a short range
+    ("1910-11" gives 1910 and 1911)."""
+    text = text or ""
+    years = set(_YEAR_RE.findall(text))
+    for m in _SHORT_RANGE_RE.finditer(text):
+        years.add(m.group(1) + m.group(3))
+    return years
+
+
+_ROMAN_TOKEN_RE = re.compile(r"[A-Za-z]+")
+_ROMAN_GAP_RE = re.compile(r"^[\s.,]{0,4}$")
+_ROMAN_LETTERS_RE = re.compile(r"^[MDCLXVIJmdclxvij]+$")
+_ROMAN_CANON_RE = re.compile(
+    r"^M{1,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$")
+_ROMAN_VALUES = {"M": 1000, "D": 500, "C": 100, "L": 50, "X": 10, "V": 5,
+                 "I": 1}
+
+
+def _roman_value(letters) -> int:
+    total, prev = 0, 0
+    for ch in reversed(letters):
+        v = _ROMAN_VALUES[ch]
+        if v < prev:
+            total -= v
+        else:
+            total += v
+            prev = v
+    return total
+
+
+def roman_years_in(text) -> set:
+    """Years printed in Roman numerals in `text` ("M. DC. XIII.",
+    "MDCXIII", "m.dc.xiij"), as four-digit strings (1.17.0). The numeral is
+    whole words of Roman letters joined by dots, commas or spaces and
+    beginning with M; the longest run that is a standard numeral counts, so
+    a word after it ("I", "C") is not read into the year. Only 1500-2099,
+    as years_in()."""
+    words = list(_ROMAN_TOKEN_RE.finditer(text or ""))
+    years = set()
+    i = 0
+    while i < len(words):
+        if not (_ROMAN_LETTERS_RE.match(words[i].group(0))
+                and words[i].group(0)[0] in "Mm"):
+            i += 1
+            continue
+        run = [words[i].group(0)]
+        j = i + 1
+        while (j < len(words) and _ROMAN_LETTERS_RE.match(words[j].group(0))
+               and _ROMAN_GAP_RE.match(
+                   text[words[j - 1].end():words[j].start()])):
+            run.append(words[j].group(0))
+            j += 1
+        for k in range(len(run), 0, -1):
+            letters = "".join(run[:k]).upper().replace("J", "I")
+            if _ROMAN_CANON_RE.match(letters):
+                value = _roman_value(letters)
+                if 1500 <= value <= 2099:
+                    years.add(str(value))
+                break
+        i = j
+    return years
+
+
+def record_year_not_dated(first, merged, said, record) -> list:
+    """Years the reply's alt text, description or agreement gives that no
+    date field of the record (RECORD_DATE_LABELS) holds and the image does
+    not show (the draft's alt text, description and transcription): a year
+    read out of a title or a name (1.12.5). Quoted passages are left out —
+    the image's text and the record's title are quoted as written, not
+    claimed as dates. Reported on the row, never rewritten."""
+    if not record:
+        return []
+    known = set()
+    for label, value in record.get("fields", []):
+        if label in RECORD_DATE_LABELS:
+            known |= years_in(str(value))
+    for name in ("ALT TEXT", "DESCRIPTION", "TRANSCRIPTION"):
+        known |= years_in(first.get(name))
+    known |= years_in(merged.get("TRANSCRIPTION"))
+    # A title page that dates itself in Roman numerals shows its year
+    # (1.17.0): the transcription keeps "M. DC. XIII." as printed.
+    known |= roman_years_in(first.get("TRANSCRIPTION"))
+    known |= roman_years_in(merged.get("TRANSCRIPTION"))
+    # A record value repeated as written (a creator named for a year) is a
+    # name, not a date claimed for the image.
+    names = sorted((str(v) for label, v in record.get("fields", [])
+                    if label not in RECORD_DATE_LABELS and years_in(str(v))),
+                   key=len, reverse=True)
+    found = []
+    for text in (merged.get("ALT TEXT"), merged.get("DESCRIPTION"), said):
+        text = _QUOTED_RE.sub(" ", text or "")
+        for name in names:
+            text = re.sub(re.escape(name), " ", text, flags=re.I)
+        for y in sorted(years_in(text)):
+            if y not in known and y not in found:
+                found.append(y)
     return found
 
 
@@ -2369,10 +3230,41 @@ def merge_record_reply(first, raw, record=None):
     merged, marked = keep_marked_doubts(first, merged)
     if marked:
         notes.append(marked)
-    quoted = quoted_record_wording(merged, record)
+    before = merged
+    merged, restored = restore_image_spelling(merged)
+    for changes in restored:
+        notes.append("a quotation of the image's text changed its spelling; "
+                     "the image's spelling was restored ({})".format(changes))
+    if restored:
+        # 1.14.2: the sidecar must not say the record settled a word the
+        # image spells otherwise.
+        kept = kept_spellings(restored, before, merged)
+        merged = note_kept_spellings(merged, kept)
+        said = kept_said(said, kept)
+        if verdict == "settled" and record_spells(record,
+                                                  [q for q, _w in kept]):
+            verdict = "conflict"
+            notes.append("the record check said the record settled the "
+                         "reading, but the record spells a quoted word "
+                         "otherwise than the image; verdict conflict")
+    respelled = respelled_quotes(merged)
+    for _q, changes in respelled:
+        notes.append("a quotation of the image's text changes its spelling "
+                     "({})".format(changes))
+    sics = sic_not_in_image(merged)
+    if sics:
+        notes.append("[sic] follows a word the transcription does not "
+                     "have ({})".format(", ".join(sics)))
+    quoted = [q for q in quoted_record_wording(merged, record)
+              if q not in [r[0] for r in respelled]]
     if quoted:
         notes.append("the alt text or description quotes the record's "
                      "wording ({})".format(len(quoted)))
+    years = record_year_not_dated(first, merged, said, record)
+    if years:
+        notes.append("the reply gives a year that no date field of the "
+                     "record holds and the image does not show "
+                     "({})".format(", ".join(years)))
     places = record_place_in_alt(first, merged, record)
     if places:
         notes.append("the alt text adds a place from the record "
@@ -2483,10 +3375,11 @@ REPORT_HEADERS = ["Order", "Image File", "Folder", "Context ID",
                   "Retries", "Time", "Admin Record URL",
                   "In Tok", "Out Tok", "Think Tok", "Cached Tok",
                   "Transcription Chars", "Flags", "Served Model",
-                  "AI Gate", "Record URL", "Record Check"]
+                  "Record URL", "Record Check", "Fallback",
+                  "Translation Chars"]
 REPORT_WIDTHS = [8, 44, 28, 26, 10, 36, 13, 11, 70, 11, 14, 34, 60, 44,
-                 30, 9, 9, 60, 10, 10, 11, 12, 20, 30, 26, 28, 60, 30]
-REPORT_LINK_COLS = (18, 27)
+                 30, 9, 9, 60, 10, 10, 11, 12, 20, 30, 26, 60, 30, 50, 18]
+REPORT_LINK_COLS = (18, 26)
 
 # Under-transcription is judged against the run's OWN median, not a fixed
 # character count: a folder of blank endpapers is uniformly short and must
@@ -2760,14 +3653,14 @@ def outcome_tone(problems, succeeded=None):
 # The page's settings, by element id, remembered across launches (DC-FORM, 1.0.1).
 FORM_FIELDS = ("srcfolder", "srcrun", "srcpaths", "srcdir", "rptdir", "recursive",
     "pathbox", "profile", "endpoint", "dbeside", "dfolder", "skip", "outdir",
-    "delay", "retries", "maxdim", "conc", "maxtok", "aioverride",
-    "recbook", "reccheck",
+    "delay", "retries", "maxdim", "conc", "maxtok",
+    "recbook", "reccheck", "fallback", "fallbacks",
 )
 # The page's other controls, which are NOT kept, and why: the queue filter, the log copy box, and the profile dialog, which saves itself.
 # Every control on the page is in one list or the other (_verify_pages.py).
 FORM_NOT_KEPT = (
     "filter", "logfull", "p_name", "p_desc", "p_alt", "p_prompt",
-    "p_default",
+    "p_default", "p_ver",
 )
 
 
@@ -2899,6 +3792,24 @@ def remember_form_request(handler):
             STATE["form_save_said"] = True
     return {"ok": True, "saved": not why}, 200
 # ---- /DC-FORM --------------------------------------------------------------
+
+
+def follow_archival_once():
+    """1.16.0: a form remembered with the factory profile Archival follows
+    it to Historical Texts, once Archival is no longer listed. Done once per
+    launch, after form_for_page(); kept here, outside the DC-FORM block."""
+    with LOCK:
+        if STATE.get("form_followed"):
+            return
+        STATE["form_followed"] = True
+        form = STATE.get("form")
+    fields = (form or {}).get("fields") if isinstance(form, dict) else None
+    if not isinstance(fields, dict) or fields.get("profile") != ARCHIVAL_NAME:
+        return
+    names = [p["name"] for p in load_profiles()["profiles"]]
+    if ARCHIVAL_NAME not in names and HISTORICAL_TEXTS_NAME in names:
+        with LOCK:
+            fields["profile"] = HISTORICAL_TEXTS_NAME
 
 
 # ---- DC-RUN 1 -------------------------------------------------------------
@@ -3038,7 +3949,8 @@ def _hms(seconds: float) -> str:
 # ---------------------------------------------------------------------------
 def describe_one(entry, ep, profile, max_dim, max_retries, have_pymupdf,
                  sleep_fn, log_fn, timeout=AI_TIMEOUT, max_tokens=None,
-                 records=None, record_check="doubts", notice=None):
+                 records=None, record_check="doubts", notice=None,
+                 fallback=""):
     """Returns (sidecar_text, sections, warnings, retries, prep_note,
     usage, check). `check` says what the record pass did for this image:
     {"url", "status", "verdict", "agreement", "by", "date"}; its status
@@ -3087,11 +3999,142 @@ def describe_one(entry, ep, profile, max_dim, max_retries, have_pymupdf,
                 warnings.extend(notes)
                 check.update(status=verdict, verdict=verdict,
                              agreement=said)
-    text = build_sidecar(entry, sections, ep, profile["name"],
+    text = build_sidecar(entry, sections, ep, profile_label(profile),
                          time.strftime("%Y-%m-%d %H:%M"),
                          served=usage.get("model"), record=record,
-                         check=check, notice=notice)
+                         check=check, notice=notice, fallback=fallback)
     return text, sections, warnings, retries, note, usage, check
+
+
+# ---------------------------------------------------------------------------
+# Fallback endpoint (1.15.0). When the run's endpoint gives no usable answer
+# for an image, the whole image is described again on the fallback, so each
+# sidecar comes from one model. Only an answer that never came counts: a
+# provider stop (recitation, safety, a reply cut off), an error that outlasted
+# the retries, or a record check that failed. A quality flag (a short
+# transcription, an Uncertain line at odds with the marks) is a reading to
+# review, never a reason to ask another model. A file that cannot be read is
+# the file's problem, not the endpoint's. A run asks the fallback at most
+# cfg["fallbacks"] times, so a broken key cannot send a whole run to it.
+# ---------------------------------------------------------------------------
+DEFAULT_FALLBACKS = 50
+MAX_FALLBACKS = 1000
+NO_FALLBACK = "none"
+
+
+def parse_fallbacks(raw):
+    """(cap, error) for the job form's Fallbacks per run. ONE function,
+    called by /api/start and /api/preview alike (contract 11)."""
+    if raw is None:
+        return DEFAULT_FALLBACKS, ""
+    field = "Fallbacks per run"
+    text = str(raw).strip()
+    if text == "":
+        return None, ("{} is empty - enter a number from 0 to {:,} ({} is "
+                      "the default).".format(field, MAX_FALLBACKS,
+                                             DEFAULT_FALLBACKS))
+    try:
+        cap = int(text)
+    except (TypeError, ValueError):
+        return None, "{} must be a whole number.".format(field)
+    if not 0 <= cap <= MAX_FALLBACKS:
+        return None, "{} must be between 0 and {:,}.".format(
+            field, MAX_FALLBACKS)
+    return cap, ""
+
+
+def fallback_reason(error=None, check=None) -> str:
+    """Why the run's endpoint gave no usable answer, or "" when it did.
+    `error` is the AIError its request raised; `check` is describe_one()'s
+    record-check dict."""
+    if isinstance(error, AIError):
+        return str(error)
+    status = str((check or {}).get("status") or "")
+    if status.startswith("failed:"):
+        return "record check " + status
+    return ""
+
+
+def take_fallback(cfg) -> bool:
+    """Count one use of the fallback against the run's cap; False once the
+    cap is reached. Safe across the run's worker threads."""
+    lock = cfg.setdefault("fallback_lock", threading.Lock())
+    with lock:
+        if cfg.get("fallbacks_used", 0) >= cfg.get("fallbacks",
+                                                   DEFAULT_FALLBACKS):
+            return False
+        cfg["fallbacks_used"] = cfg.get("fallbacks_used", 0) + 1
+        return True
+
+
+def describe_with_fallback(entry, cfg, ep, profile, timeout=AI_TIMEOUT):
+    """describe_one() on the run's endpoint, then, where it gave no usable
+    answer, on cfg["fallback_ep"] (1.15.0). Returns describe_one()'s tuple
+    plus a dict {"by", "why"} — by is the fallback's name when it answered.
+    The tokens of both attempts are counted; the served model is the one
+    whose answer is in the sidecar. Raises as describe_one() does when no
+    answer can be had; an AIError raised after a fallback carries .fallback,
+    a line for the report."""
+    fb = cfg.get("fallback_ep")
+
+    def run(endpoint, note=""):
+        return describe_one(
+            entry, endpoint, profile, cfg["max_dim"], cfg["retries"],
+            cfg["have_pymupdf"], sleep_interruptible, log, timeout=timeout,
+            max_tokens=cfg.get("max_tokens"), records=cfg.get("records"),
+            record_check=cfg.get("record_check", "doubts"),
+            notice=cfg.get("notice"), fallback=note)
+
+    first, err = None, None
+    try:
+        first = run(ep)
+    except AIError as e:
+        if not fb:
+            raise
+        err = e
+    why = fallback_reason(err, first[6] if first else None) if fb else ""
+    if not why:
+        return first + ({"by": "", "why": ""},)
+    if not take_fallback(cfg):
+        log("    no fallback left in this run (the cap of {} was reached)"
+            .format(cfg.get("fallbacks", DEFAULT_FALLBACKS)))
+        if first is None:
+            err.fallback = "not asked: the cap of {} was reached".format(
+                cfg.get("fallbacks", DEFAULT_FALLBACKS))
+            raise err
+        return first + ({"by": "", "why": "not asked: the cap was "
+                         "reached"},)
+    log("    fallback: {} after {}: {}".format(fb["name"], ep["name"], why))
+    spent = (first[5] if first else getattr(err, "usage", None)) or {}
+    spent_retries = (first[3] if first else getattr(err, "retries", 0)) or 0
+    after = "after {}: {}".format(ep["name"], why)
+    try:
+        second = run(fb, note=after)
+    except (AIError, FileError) as e2:
+        line = "{} failed too: {}".format(fb["name"], e2)
+        if first is not None:
+            # The first reading stands: a failed fallback must not cost
+            # an image that was described.
+            text, sections, warnings, retries, note, usage, check = first
+            warnings = list(warnings) + ["fallback " + line]
+            usage = dict(sum_usage(usage, getattr(e2, "usage", None)))
+            usage["model"] = (first[5] or {}).get("model", "")
+            return (text, sections, warnings,
+                    retries + (getattr(e2, "retries", 0) or 0), note,
+                    usage, check, {"by": "", "why": why + "; " + line})
+        out = AIError("{}; fallback {}".format(err, line),
+                      status=getattr(e2, "status", None))
+        out.usage = sum_usage(spent, getattr(e2, "usage", None))
+        out.retries = spent_retries + (getattr(e2, "retries", 0) or 0)
+        out.fallback = "asked {} {}; {}".format(fb["name"], after, line)
+        raise out
+    text, sections, warnings, retries, note, usage, check = second
+    total = dict(sum_usage(spent, usage))
+    total["model"] = (usage or {}).get("model", "")
+    warnings = (["described by the fallback {} {}".format(fb["name"], after)]
+                + list(warnings))
+    return (text, sections, warnings, retries + spent_retries, note, total,
+            check, {"by": fb["name"], "why": why})
 
 
 def _sidecar_dest(entry, cfg):
@@ -3119,12 +4162,12 @@ def process_one(entry, idx, cfg, ep, profile):
            "uncertain": "", "sidecar": "", "status": "", "retries": 0,
            "admin_url": entry["admin_url"],
            "in_tok": 0, "out_tok": 0, "think_tok": 0, "cache_tok": 0,
-           "tchars": 0,
+           "tchars": 0, "xchars": 0,
            "uncertain_state": "absent", "has_notes": False, "flags": "",
-           "served": "", "gate": "",
+           "served": "",
            "record_url": (record_for(entry, cfg.get("records"))
                           or {}).get("url", ""),
-           "record_check": ""}
+           "record_check": "", "fallback": ""}
     dest = _sidecar_dest(entry, cfg)
     try:
         if entry["sidecar"] and cfg["dest"] == "beside" and cfg["skip"]:
@@ -3135,21 +4178,11 @@ def process_one(entry, idx, cfg, ep, profile):
             row["status"] = "Skipped (sidecar exists)"
             row["sidecar"] = dest
             return _finish_row(row, t_file)
-        # After the skips: an image this run would not describe anyway is
-        # not one the gate held back.
-        allowed, row["gate"] = ai_gate(entry, cfg.get("ai_override"))
-        if not allowed:
-            log("    AI gate: {}".format(row["gate"]))
-            row["status"] = "Skipped ({})".format(row["gate"])
-            return _finish_row(row, t_file)
         (text, sections, warnings, retries, _note, usage,
-         check) = describe_one(
-            entry, ep, profile, cfg["max_dim"], cfg["retries"],
-            cfg["have_pymupdf"], sleep_interruptible, log,
-            max_tokens=cfg.get("max_tokens"),
-            records=cfg.get("records"),
-            record_check=cfg.get("record_check", "doubts"),
-            notice=cfg.get("notice"))
+         check, fbinfo) = describe_with_fallback(entry, cfg, ep, profile)
+        row["fallback"] = ("{} after {}: {}".format(
+            fbinfo["by"], ep["name"], fbinfo["why"]) if fbinfo["by"]
+            else fbinfo["why"])
         row["record_url"] = check["url"]
         row["record_check"] = check["status"]
         _atomic_write(dest, text)
@@ -3163,7 +4196,9 @@ def process_one(entry, idx, cfg, ep, profile):
         row["uncertain"] = extract_uncertain(sections)
         row["uncertain_state"] = uncertain_state(sections)
         row["has_notes"] = bool((sections.get("NOTES") or "").strip())
-        row["tchars"] = len(sections.get("TRANSCRIPTION", "") or "")
+        shown, translation = split_translation(sections.get("TRANSCRIPTION"))
+        row["tchars"] = len(shown)
+        row["xchars"] = len(translation)
         row["in_tok"] = usage.get("in", 0)
         row["out_tok"] = usage.get("out", 0)
         row["think_tok"] = usage.get("think", 0)
@@ -3194,6 +4229,7 @@ def process_one(entry, idx, cfg, ep, profile):
         row["cache_tok"] = billed.get("cache_read", 0)
         row["served"] = billed.get("model", "")
         row["retries"] = getattr(e, "retries", 0)
+        row["fallback"] = getattr(e, "fallback", "")
     except Exception as e:
         add_warning()
         log("  WARNING: {}: unexpected {}: {}".format(
@@ -3203,9 +4239,20 @@ def process_one(entry, idx, cfg, ep, profile):
     return _finish_row(row, t_file)
 
 
-def run_served_note(rows, ep):
+def run_served_note(rows, ep, fallback_ep=None):
     """The Summary's "Model served" line, from the rows that reached the
-    endpoint (a skipped row never asked anything)."""
+    endpoint (a skipped row never asked anything). Rows the fallback
+    answered (1.15.0) are judged against the fallback's model."""
+    by_fb = [r for r in rows if fallback_ep and str(r.get("fallback", ""))
+             .startswith(fallback_ep["name"] + " after ")]
+    if by_fb:
+        rest = [r for r in rows if r not in by_fb]
+        note = run_served_note(rest, ep)
+        served = ""
+        for r in by_fb:
+            served = merge_served(served, r.get("served"))
+        return "{} Fallback ({} image(s)): {}".format(
+            note, len(by_fb), served_note(fallback_ep.get("model"), served))
     asked = [r for r in rows if not str(r.get("status", ""))
              .startswith("Skipped")]
     if not asked:
@@ -3218,6 +4265,20 @@ def run_served_note(rows, ep):
     if served and unnamed:
         note += " {} row(s) did not say.".format(unnamed)
     return note
+
+
+def fallback_summary(cfg, rows) -> str:
+    """The Summary's Fallback endpoint line (1.15.0)."""
+    fb = cfg.get("fallback_ep")
+    if not fb:
+        return "None"
+    used = sum(1 for r in rows if str(r.get("fallback", ""))
+               .startswith(fb["name"] + " after "))
+    return ("{} ({}) · model {} · up to {} per run · answered for {} "
+            "image(s); asked {} time(s)".format(
+                fb["name"], fb["kind"], fb["model"],
+                cfg.get("fallbacks", DEFAULT_FALLBACKS), used,
+                cfg.get("fallbacks_used", 0)))
 
 
 def _finish_row(row, t_file):
@@ -3234,8 +4295,10 @@ def _row_values(row):
             row["in_tok"] or "", row["out_tok"] or "",
             row["think_tok"] or "", row["cache_tok"] or "",
             row["tchars"] or "", row["flags"], row.get("served") or "",
-            row.get("gate") or "", row.get("record_url") or "",
-            row.get("record_check") or ""]
+            row.get("record_url") or "",
+            row.get("record_check") or "",
+            row.get("fallback") or "",
+            row.get("xchars") or ""]
 
 
 # ---------------------------------------------------------------------------
@@ -3370,10 +4433,12 @@ def describe_worker(session, cfg, ep, profile):
                                        MANIFEST["version"])),
             ("Source", cfg["source"]),
             ("Profile", "{} (alt-text limit {} characters)".format(
-                profile["name"], profile["max_alt_chars"])),
+                profile_label(profile), profile["max_alt_chars"])),
             ("Endpoint", "{} ({}) · model {}".format(
                 ep["name"], ep["kind"], ep["model"])),
-            ("Model served", run_served_note(rows, ep)),
+            ("Model served", run_served_note(rows, ep,
+                                             cfg.get("fallback_ep"))),
+            ("Fallback endpoint", fallback_summary(cfg, rows)),
             ("Sidecars written", "Beside each image"
              if cfg["dest"] == "beside" else
              "DC_ImageDescriptions_{}/".format(cfg["run_stamp"])),
@@ -3385,15 +4450,6 @@ def describe_worker(session, cfg, ep, profile):
                      ", {} concurrent".format(cfg["concurrency"]))),
             ("Max image dimension", "{} px".format(cfg["max_dim"])),
             ("Reply limit", "{} output tokens".format(cfg["max_tokens"])),
-            ("AI gate", "override on — hidden and restricted images "
-             "were sent" if cfg.get("ai_override") else
-             "public images only (the downloader report's Visibility "
-             "public and Access open or n/a); images with no downloader "
-             "record are sent, marked \"visibility not known\"; a "
-             "downloader's image no report describes is held back"),
-            ("Images the gate held back", sum(
-                1 for r in rows
-                if str(r.get("gate", "")).endswith("not sent"))),
             ("Record metadata", record_summary(cfg, rows)),
             ("Images in run", "{} of {} queued{}".format(
                 len(rows), total, " — " + note if note else "")),
@@ -3453,7 +4509,7 @@ def describe_worker(session, cfg, ep, profile):
             set_state(out_dir=folder)
             log("Sidecar folder: " + folder)
         log("Describing {} image(s) — profile '{}' via {} ({}).".format(
-            total, profile["name"], ep["name"], ep["model"]))
+            total, profile_label(profile), ep["name"], ep["model"]))
         if cfg["concurrency"] > 1:
             log("Running {} requests at a time.".format(cfg["concurrency"]))
             run_pool(entries, cfg, ep, profile, rows, total, t0)
@@ -3469,20 +4525,16 @@ def describe_worker(session, cfg, ep, profile):
                     sleep_interruptible(cfg["delay"])
         set_state(phase="writing")
         set_progress(total, total, "Writing report…")
-        log("Model: " + run_served_note(rows, ep))
+        log("Model: " + run_served_note(rows, ep, cfg.get("fallback_ep")))
         path = finish_report()
         with LOCK:
             n_warn = STATE["warnings"]
         n_ok = sum(1 for r in rows if r["status"].startswith("Described"))
         n_skip = sum(1 for r in rows if r["status"].startswith("Skipped"))
-        n_held = sum(1 for r in rows
-                     if str(r.get("gate", "")).endswith("not sent"))
         n_fail = sum(1 for r in rows if r["status"].startswith("Failed"))
         summary = "{} described".format(n_ok)
-        if n_skip - n_held:
-            summary += ", {} skipped".format(n_skip - n_held)
-        if n_held:
-            summary += ", {} not sent (hidden or restricted)".format(n_held)
+        if n_skip:
+            summary += ", {} skipped".format(n_skip)
         if n_fail:
             summary += ", {} failed".format(n_fail)
         if n_warn:
@@ -3948,7 +5000,6 @@ def validate_start(req, model, tools, ai_cfg, profile_cfg, session=None):
                                        DEFAULT_CONCURRENCY)),
             "endpoint": str(req.get("endpoint", "")).strip(),
             "profile": str(req.get("profile", "")).strip(),
-            "ai_override": bool(req.get("ai_override", False)),
         }
     except (TypeError, ValueError):
         return "Bad request.", None, None, None
@@ -3975,6 +5026,27 @@ def validate_start(req, model, tools, ai_cfg, profile_cfg, session=None):
     if not ep.get("api_key"):
         return ("AI endpoint '{}' has no API key.".format(cfg["endpoint"]),
                 None, None, None)
+    # 1.15.0: the fallback endpoint and the run's cap, checked here so Start
+    # and Preview refuse the same things (contract 11).
+    fb_name = str(req.get("fallback") or "").strip()
+    cfg["fallback_ep"] = None
+    if fb_name and fb_name != NO_FALLBACK:
+        fb = find_endpoint(ai_cfg, fb_name)
+        if fb is None:
+            return ("Fallback endpoint '{}' is not in the list — choose "
+                    "another, or None.".format(fb_name), None, None, None)
+        if fb["name"] == ep["name"]:
+            return ("The fallback endpoint must differ from the endpoint — "
+                    "choose another, or None.", None, None, None)
+        if not fb.get("api_key"):
+            return ("Fallback endpoint '{}' has no API key.".format(fb_name),
+                    None, None, None)
+        cfg["fallback_ep"] = fb
+    cap, err = parse_fallbacks(req.get("fallbacks"))
+    if err:
+        return err, None, None, None
+    cfg["fallbacks"], cfg["fallbacks_used"] = cap, 0
+    cfg["fallback_lock"] = threading.Lock()
     profile = find_profile(profile_cfg, cfg["profile"])
     if profile is None:
         return ("Description profile '{}' not found.".format(cfg["profile"]),
@@ -4212,9 +5284,8 @@ PAGE = r"""<!DOCTYPE html>
    <span class="browse-row"><input type="text" id="rptdir" data-path="folder" value="" autocomplete="off" spellcheck="false" aria-describedby="rpthint"><button type="button" class="small secondary" data-browse="folder" data-for="rptdir" data-title="Reports folder, if saved elsewhere (optional)" aria-label="Browse for Reports folder, if saved elsewhere (optional)" hidden>Browse…</button></span><span class="browse-msg" id="rptdir-browsemsg" role="status" aria-live="polite"></span>
    <p class="hint" id="rpthint">When the downloader wrote its reports to a
     folder of their own, choose that run's report folder (or the folder
-    that holds it), so each file's visibility and access are read from
-    them. A file no report describes is held back from the AI endpoint
-    unless the override is on.</p>
+    that holds it), so each file's record (Context ID, Article ID, title
+    and admin link) is read from them.</p>
   </div>
  </div>
  <div id="pathswrap" hidden>
@@ -4248,7 +5319,7 @@ PAGE = r"""<!DOCTYPE html>
  <p class="hint" id="profdesc"></p>
  <div id="profwrap" hidden>
   <table class="reg" aria-label="Description profiles"><thead>
-   <tr><th scope="col">Profile</th><th scope="col">Alt limit</th>
+   <tr><th scope="col">Profile</th><th scope="col">Prompt version</th><th scope="col">Alt limit</th>
    <th scope="col">What it produces</th></tr></thead><tbody id="profbody"></tbody></table>
   <div class="row">
    <button type="button" id="addprof" class="small">Add profile</button>
@@ -4291,17 +5362,27 @@ PAGE = r"""<!DOCTYPE html>
   <button type="button" id="testep" class="small secondary" disabled>Test</button>
  </div>
  <div id="epstatus" class="hint" role="status" aria-live="polite"></div>
- <div class="inline"><input type="checkbox" id="aioverride"
-   aria-describedby="gatehint">
-  <label for="aioverride">Also send hidden and restricted images
-   (override)</label></div>
- <p class="hint" id="gatehint">By default an image goes to the AI endpoint
-  only when the downloader's report marks it public and open. An image the
-  downloader named but no report describes is held back; other images from
-  a plain folder carry no visibility and are sent. The report's AI Gate
-  column says what was decided for each image.</p>
  <div class="row"><button type="button" id="usedim" class="small secondary"
    hidden>Use the recommended image size for this endpoint</button></div>
+ <div class="row">
+  <div>
+   <label for="fallback">Fallback endpoint</label>
+   <select id="fallback" aria-describedby="fallbackhint"><option value="none">None — no fallback</option></select>
+  </div>
+  <div>
+   <label for="fallbacks">Fallbacks per run</label>
+   <input type="number" id="fallbacks" min="0" max="1000" step="1" value="50"
+    aria-describedby="fallbackhint">
+  </div>
+ </div>
+ <p class="hint" id="fallbackhint">When the endpoint gives no usable answer
+  for an image — the provider stops the reply (for example "recitation"), an
+  error outlasts the retries, or the record check fails — the whole image is
+  described again on the fallback, so each sidecar comes from one model. A
+  short transcription or another quality flag never sends an image to the
+  fallback. The cap keeps a broken key from sending a whole run there. The
+  default fallback is set beside the default endpoint in Settings ›
+  AI endpoints.</p>
  <p class="hint">Endpoints are managed for the whole suite in
   <a href="__HUB__#/settings" target="dcAdminSuiteHub">Settings ›
   AI endpoints</a> — add or rotate a key there once and every module sees it,
@@ -4418,6 +5499,9 @@ PAGE = r"""<!DOCTYPE html>
  <input type="text" id="p_desc" autocomplete="off">
  <label for="p_alt" style="margin-top:.5rem">Alt-text character limit (reported, not enforced)</label>
  <input type="number" id="p_alt" min="40" max="500" value="125">
+ <label for="p_ver" style="margin-top:.5rem">Prompt version (optional, such as 1.4 &mdash; give a new one when you change the prompt)</label>
+ <input type="text" id="p_ver" autocomplete="off" inputmode="decimal" aria-describedby="p_vnote">
+ <p id="p_vnote" hidden style="margin:.3rem 0 0"></p>
  <label for="p_prompt" style="margin-top:.5rem">Prompt sent with every image</label>
  <textarea id="p_prompt" spellcheck="false"></textarea>
  <div class="inline" style="margin-top:.5rem"><input type="checkbox" id="p_default">
@@ -4573,13 +5657,14 @@ function logOffer(txt, what){
   ta.value = txt; ta.hidden = false; ta.focus(); ta.select();
   logSay(what + ' selected below. Press Ctrl+C (Cmd+C) to copy.');
 }
-/* The status line is copied with the log unless the page is idle, when
-   the line is only an instruction, not a result. */
+/* The status line is copied with the log. Idle with nothing logged, the
+   line is only an instruction, so nothing is copied; idle after a run
+   (a harvest ends idle with its summary), it goes with the log. */
 function copyLog(){
   fetch('/api/log', {cache:'no-store'})
     .then(function(r){ return r.ok ? r.text() : Promise.reject(r.status); })
     .then(function(txt){
-      var st = logPhase === 'idle' ? '' : logStatusText();
+      var st = (logPhase === 'idle' && !txt) ? '' : logStatusText();
       if(!txt && !st){ logSay('Nothing has been logged since the last clean start.'); return; }
       var n = logLines(txt);
       var lines = n + ' line' + (n === 1 ? '' : 's');
@@ -4890,6 +5975,7 @@ browseInit();
 const $=id=>document.getElementById(id);
 let paused=false,filesVersion=0,entries=[],checked=new Set(),
     aiCfg={endpoints:[],'default':''},profCfg={profiles:[],'default':''},
+    profEdited=new Set(),profLoaded={version:'',prompt_sha:''},
     epIndex=-1,profIndex=-1,lastFocus=null,tools={},busy=false;
 const RUNNING=['starting','scanning','describing','writing'];
 
@@ -5060,12 +6146,18 @@ function renderProfiles(){
   b.textContent=p.name+(profCfg['default']===p.name?' (default)':'');
   b.addEventListener('click',()=>openProf(i));
   td.append(b);tr.append(td);
-  [String(p.max_alt_chars),
+  [verText(p),String(p.max_alt_chars),
    p.description].forEach(v=>{
    const c=document.createElement('td');c.textContent=v;tr.append(c);});
   tr.addEventListener('click',ev=>{if(ev.target===b)return;openProf(i);});
   body.append(tr);
  });
+}
+/* The prompt version as the table shows it (1.17.0): "v1.4", and
+   "v1.4, prompt edited" once the prompt changed under that version. */
+function verText(p){
+ if(!p.version)return '';
+ return 'v'+p.version+(profEdited.has(p.name)?', prompt edited':'');
 }
 function syncProfDesc(){
  const p=profCfg.profiles.find(x=>x.name===$('profile').value);
@@ -5078,10 +6170,18 @@ $('editprofiles').addEventListener('click',()=>{
 function openProf(i){
  profIndex=i;lastFocus=document.activeElement;
  const p=i>=0?profCfg.profiles[i]
-   :{name:'',description:'',prompt:'',max_alt_chars:125};
+   :{name:'',description:'',prompt:'',max_alt_chars:125,version:'',
+     prompt_sha:''};
  $('ptitle').textContent=i>=0?'Edit profile':'Add profile';
  $('p_name').value=p.name;$('p_desc').value=p.description;
  $('p_alt').value=p.max_alt_chars;$('p_prompt').value=p.prompt;
+ $('p_ver').value=p.version||'';
+ profLoaded={version:p.version||'',prompt_sha:p.prompt_sha||''};
+ const vn=$('p_vnote');
+ vn.textContent=i>=0&&profEdited.has(p.name)?
+   'The prompt has changed since version '+p.version+' was given to it, '+
+   'so sidecars say “edited”. Give it a new version to clear that.':'';
+ vn.hidden=!vn.textContent;
  $('p_default').checked=i>=0&&profCfg['default']===p.name;
  $('p_delete').style.display=i>=0?'':'none';
  $('p_dup').style.display=i>=0?'':'none';
@@ -5103,7 +6203,7 @@ async function saveProfiles(cand){
   if($('pback').style.display==='flex')profErr(data.error);
   else showErr(data.error);
   return false;}
- profCfg=data.config;renderProfiles();
+ profCfg=data.config;profEdited=new Set(data.edited||[]);renderProfiles();
  showOk('Profiles saved.');
  return true;
 }
@@ -5111,7 +6211,12 @@ $('p_save').addEventListener('click',async()=>{
  clearErr();profErr('');
  const p={name:$('p_name').value.trim(),description:$('p_desc').value.trim(),
   prompt:$('p_prompt').value,
-  max_alt_chars:parseInt($('p_alt').value||'125',10)};
+  max_alt_chars:parseInt($('p_alt').value||'125',10),
+  version:$('p_ver').value.trim()};
+ /* The same version keeps the fingerprint it was given with, so a prompt
+    changed under it shows as edited; a new version is given to the prompt
+    as saved now (the module stamps it) (1.17.0). */
+ p.prompt_sha=p.version&&p.version===profLoaded.version?profLoaded.prompt_sha:'';
  const cand={profiles:profCfg.profiles.slice(),'default':profCfg['default']};
  if(profIndex>=0)cand.profiles[profIndex]=p;else cand.profiles.push(p);
  if($('p_default').checked)cand['default']=p.name;
@@ -5146,7 +6251,8 @@ $('resetprof').addEventListener('click',async()=>{
              'profiles will be removed.'))return;
  const data=await api('/api/profiles/reset',{});
  if(data.error){showErr(data.error);return;}
- profCfg=data.config;renderProfiles();showOk('Factory profiles restored.');
+ profCfg=data.config;profEdited=new Set(data.edited||[]);renderProfiles();
+ showOk('Factory profiles restored.');
 });
 /* Duplicate (2026-10-02, for the public release): copy a profile, then
    edit it. The copy takes what is in the form NOW, so nothing typed is
@@ -5222,6 +6328,21 @@ function renderEndpoints(){
   sel.append(o);
  });
  sel.value=aiCfg.endpoints.some(e=>e.name===cur)?cur:(aiCfg['default']||'');
+ /* 1.15.0: the fallback list. None is a choice of its own, kept as "none",
+    so a run saved without a fallback is not given the default again. */
+ const fcur=$('fallback').value, fsel=$('fallback');
+ fsel.textContent='';
+ const fnone=document.createElement('option');
+ fnone.value='none';fnone.textContent='None — no fallback';
+ fsel.append(fnone);
+ aiCfg.endpoints.forEach(ep=>{
+  const o=document.createElement('option');
+  o.value=ep.name;o.textContent=ep.name+' ('+ep.kind+' · '+ep.model+')';
+  fsel.append(o);
+ });
+ fsel.value=(fcur==='none'&&fsel.dataset.seen)||aiCfg.endpoints.some(e=>e.name===fcur)
+  ?fcur:(aiCfg.fallback||'none');
+ fsel.dataset.seen='1';
  if(!aiCfg.endpoints.length)
   setMsg($('epstatus'),'No AI endpoints yet — add one in Settings › '+
    'AI endpoints, then Refresh.',false);
@@ -5299,9 +6420,9 @@ function runBody(){
   max_dim:parseInt($('maxdim').value||'2000',10),
   concurrency:parseInt($('conc').value||'1',10),
   max_tokens:$('maxtok').value.trim(),
-  ai_override:$('aioverride').checked,
   record_book:$('recbook').value.trim(),
   record_check:$('reccheck').value,
+  fallback:$('fallback').value,fallbacks:$('fallbacks').value.trim(),
   endpoint:$('endpoint').value,profile:$('profile').value};
 }
 $('go').addEventListener('click',async()=>{
@@ -5387,11 +6508,12 @@ async function poll(){
  const a=await api('/api/ai');
  if(a.config){aiCfg=a.config;renderEndpoints();}
  const p=await api('/api/profiles');
- if(p.config){profCfg=p.config;renderProfiles();}
+ if(p.config){profCfg=p.config;profEdited=new Set(p.edited||[]);
+  renderProfiles();}
  /* Shown once, and only when the saved Archival prompt turned out to be
-    customised: it is a notice, not an error, and it never offers Restore
-    factory profiles as the fix — that would discard the user's other
-    profiles too. */
+    customised (1.16.0: Historical Texts was added beside it): it is a
+    notice, not an error, and it never offers Restore factory profiles as
+    the fix — that would discard the user's other profiles too. */
  if(p.notice)showNote(p.notice);
  syncDimHint();
  poll();
@@ -5462,6 +6584,7 @@ def make_handler(session: dict, page: bytes):
                 return send_run_log(self)
             if self.path == "/api/state":
                 form_for_page()
+                follow_archival_once()
                 with LOCK:
                     return self._json(dict(STATE))
             if self.path == "/api/files":
@@ -5473,6 +6596,7 @@ def make_handler(session: dict, page: bytes):
             if self.path == "/api/profiles":
                 cfg = load_profiles()
                 return self._json({"config": cfg,
+                                   "edited": profiles_edited(cfg),
                                    "notice": take_prompt_notice()})
             if self.path == "/download":
                 with LOCK:
@@ -5564,26 +6688,14 @@ def make_handler(session: dict, page: bytes):
             if msg:
                 return self._json({"error": msg}, 400)
             entry = cfg["entries"][0]
-            allowed, gate = ai_gate(entry, cfg.get("ai_override"))
-            if not allowed:
-                return self._json({"error": "The AI gate holds {} back "
-                                   "({}). Turn on the override to send "
-                                   "it.".format(entry["name"], gate)},
-                                  400)
             STOP_EVENT.clear()
             PAUSE_EVENT.clear()
             log("Preview: {} via {} ({}).".format(entry["name"], ep["name"],
                                                   ep["model"]))
             try:
                 (text, _sections, warnings, retries, _note,
-                 usage, _check) = describe_one(
-                    entry, ep, profile, cfg["max_dim"], cfg["retries"],
-                    cfg["have_pymupdf"], sleep_interruptible, log,
-                    timeout=PREVIEW_TIMEOUT,
-                    max_tokens=cfg.get("max_tokens"),
-                    records=cfg.get("records"),
-                    record_check=cfg.get("record_check", "doubts"),
-                    notice=cfg.get("notice"))
+                 usage, _check, _fb) = describe_with_fallback(
+                    entry, cfg, ep, profile, timeout=PREVIEW_TIMEOUT)
             except (FileError, AIError) as e:
                 log("Preview failed: {}".format(e))
                 return self._json({"error": str(e)}, 400)
@@ -5642,7 +6754,8 @@ def make_handler(session: dict, page: bytes):
                 except OSError as e:
                     return self._json({"error": "Could not save profiles: "
                                                 "{}".format(e)}, 400)
-                return self._json({"ok": True, "config": cand})
+                return self._json({"ok": True, "config": cand,
+                                   "edited": profiles_edited(cand)})
 
             if self.path == "/api/profiles/reset":
                 cfg = {"profiles": [dict(p) for p in FACTORY_PROFILES],
@@ -5653,7 +6766,8 @@ def make_handler(session: dict, page: bytes):
                     return self._json({"error": "Could not save profiles: "
                                                 "{}".format(e)}, 400)
                 log("Factory description profiles restored.")
-                return self._json({"ok": True, "config": cfg})
+                return self._json({"ok": True, "config": cfg,
+                                   "edited": []})
 
             if self.path == "/api/ai/test":
                 name = str(req.get("name", "")).strip()

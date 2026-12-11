@@ -510,6 +510,9 @@ APP_HTML = r"""<!DOCTYPE html>
        request to put the text before the image)</label></p>
     <p><label><input type="checkbox" id="aiMDefault"> Use as the default
        endpoint</label></p>
+    <p><label><input type="checkbox" id="aiMFallback"> Use as the default
+       fallback — asked when the default endpoint gives no usable answer
+       (the Image Description Generator)</label></p>
     <div class="status" id="aiMErr" role="status" aria-live="polite"></div>
     <div class="foot">
       <button id="aiMDelete" class="danger">Delete</button>
@@ -521,7 +524,7 @@ APP_HTML = r"""<!DOCTYPE html>
 
 </main>
 <footer>
-  <p>DC Admin Suite · shell v1.13.1 · runs locally on your computer; nothing is
+  <p>DC Admin Suite · shell v1.15.0 · runs locally on your computer; nothing is
      sent anywhere except to your Digital Commons instance through your own
      Chrome session.</p>
 </footer>
@@ -763,6 +766,19 @@ async function saveCrossrefIdentity(statusEl, btn) {
   });
 }
 
+/* One program's Status cell: found with its version and place; found but
+   not usable, with what was observed; or not found. */
+function toolCell(t) {
+  if (!t.present)
+    return `<span class="pill na">not found</span>` +
+      (t.error ? " " + esc(t.error) : "");
+  const where = (t.version ? esc(t.version) + " " : "") +
+    "at <code>" + esc(t.path) + "</code>";
+  return t.problem
+    ? `<span class="pill no">found, not usable</span> ` + where + ": " + esc(t.problem)
+    : `<span class="pill ok">found</span> ` + where;
+}
+
 function renderDeps(r, statusEl) {
   if (r.module_count === 0) {
     setStatus(statusEl, "good",
@@ -770,8 +786,12 @@ function renderDeps(r, statusEl) {
       "to check. (Python " + esc(r.python) + " is ready.)");
     return;
   }
+  const tools = r.tools || [];
+  const toolsOk = tools.every(t => t.present && !t.problem);
   let html = r.all_ok
-    ? "<strong>All dependencies are installed.</strong>"
+    ? (toolsOk ? "<strong>All dependencies are installed.</strong>"
+               : "<strong>All Python packages are installed.</strong> " +
+                 "Some programs below are not found or cannot be used as they are.")
     : "<strong>Missing package" + (r.missing.length > 1 ? "s" : "") +
       ": " + esc(r.missing.join(", ")) + "</strong>";
   html += `<table><caption class="visually-hidden">Dependency check results</caption>
@@ -790,6 +810,23 @@ function renderDeps(r, statusEl) {
         esc(cd.version || "version unknown") + " at <code>" + esc(cd.path) + "</code>"
       : `<span class="pill ok">no chromedriver on PATH</span> Selenium fetches a matching one itself, which is what you want.`) +
       "</p>";
+  }
+  /* DC-TOOLS (shell 1.14.0): programs a module runs that are not pip
+     packages. Each is optional, so none turns this check red; the module
+     that uses one says what it cannot do without it. */
+  if (tools.length) {
+    html += `<table><caption>Programs modules run (optional)</caption>
+    <tr><th scope="col">Program</th><th scope="col">Status</th>
+    <th scope="col">Needed by</th></tr>` +
+      tools.map(t => `<tr><td><code>${esc(t.name)}</code></td>
+      <td>${toolCell(t)}</td>
+      <td>${esc(t.needed_by.join(", "))}</td></tr>`).join("") + "</table>";
+    tools.filter(t => t.advice.length).forEach(t => {
+      html += "<p><strong>" + esc(t.name) + ":</strong></p><ul>" +
+        t.advice.map(a => "<li>" + esc(a.text) + (a.cmd
+          ? `<pre class="cmd" tabindex="0">${esc(a.cmd)}</pre>` : "") +
+          "</li>").join("") + "</ul>";
+    });
   }
   if (r.advice.length)
     html += "<ul>" + r.advice.map(a =>
@@ -995,7 +1032,7 @@ function fillSettingsForm() {
 /* rotated in one place. Modules read config/ai_endpoints.json per     */
 /* request, so a change here reaches a running module immediately.     */
 /* ------------------------------------------------------------------ */
-let AI_CFG = { endpoints: [], "default": "" };
+let AI_CFG = { endpoints: [], "default": "", fallback: "" };
 let aiEditIndex = -1, aiLastFocus = null;
 
 async function loadAiEndpoints() {
@@ -1015,7 +1052,9 @@ function renderAiTable() {
       eps.map((ep, i) => `<tr>
         <td><button class="rowbtn" data-edit="${i}">${esc(ep.name)}</button>${
           AI_CFG["default"] === ep.name
-            ? ' <span class="pill ok">default</span>' : ""}</td>
+            ? ' <span class="pill ok">default</span>' : ""}${
+          AI_CFG.fallback === ep.name
+            ? ' <span class="pill ok">fallback</span>' : ""}</td>
         <td>${esc(ep.kind)}</td>
         <td><code>${esc(ep.model)}</code></td>
         <td>${ep.api_key
@@ -1051,6 +1090,7 @@ function openAiModal(i) {
   $("aiMCache").checked = !!ep.prompt_cache;
   syncAiCacheRow();
   $("aiMDefault").checked = i >= 0 && AI_CFG["default"] === ep.name;
+  $("aiMFallback").checked = i >= 0 && AI_CFG.fallback === ep.name;
   $("aiMDelete").style.display = i >= 0 ? "" : "none";
   setStatus($("aiMErr"), "info", "");
   $("aiModal").classList.add("open");
@@ -1096,11 +1136,17 @@ function wireAiEndpoints() {
                  api_key: $("aiMKey").value.trim(),
                  prompt_cache: $("aiMCache").checked };
     const cand = { endpoints: AI_CFG.endpoints.slice(),
-                   "default": AI_CFG["default"] };
+                   "default": AI_CFG["default"],
+                   fallback: AI_CFG.fallback || "" };
+    const was = aiEditIndex >= 0 ? AI_CFG.endpoints[aiEditIndex].name : "";
     if (aiEditIndex >= 0) cand.endpoints[aiEditIndex] = ep;
     else cand.endpoints.push(ep);
     if ($("aiMDefault").checked) cand["default"] = ep.name;
-    else if (cand["default"] === ep.name) cand["default"] = "";
+    else if (cand["default"] === ep.name || cand["default"] === was)
+      cand["default"] = "";
+    if ($("aiMFallback").checked) cand.fallback = ep.name;
+    else if (cand.fallback === ep.name || cand.fallback === was)
+      cand.fallback = "";
     if (await saveAiCfg(cand)) closeAiModal();
   });
 
@@ -1110,9 +1156,11 @@ function wireAiEndpoints() {
     if (!confirm('Delete endpoint "' + name +
         '"? Modules using it will fall back to no endpoint.')) return;
     const cand = { endpoints: AI_CFG.endpoints.slice(),
-                   "default": AI_CFG["default"] };
+                   "default": AI_CFG["default"],
+                   fallback: AI_CFG.fallback || "" };
     cand.endpoints.splice(aiEditIndex, 1);
     if (cand["default"] === name) cand["default"] = "";
+    if (cand.fallback === name) cand.fallback = "";
     if (await saveAiCfg(cand)) closeAiModal();
   });
 

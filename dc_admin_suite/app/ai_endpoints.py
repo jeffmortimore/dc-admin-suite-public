@@ -39,7 +39,7 @@ import urllib.request
 from . import settings as settings_mod
 
 AI_KINDS = ("gemini", "openai", "anthropic")
-DEFAULT_AI_CONFIG = {"endpoints": [], "default": ""}
+DEFAULT_AI_CONFIG = {"endpoints": [], "default": "", "fallback": ""}
 
 # Where the two AI modules kept this list before it was promoted. Read once,
 # to migrate; never written to again.
@@ -83,6 +83,13 @@ def normalize(cfg) -> dict:
     out["default"] = str(out.get("default", "")).strip()
     if out["default"] and out["default"] not in [e["name"] for e in eps]:
         out["default"] = ""
+    # Shell 1.15.0: the default fallback — the endpoint a module asks when
+    # the default gives no usable answer (the image describer). Never the
+    # default itself; a name no longer in the list is dropped.
+    out["fallback"] = str(out.get("fallback", "")).strip()
+    if (out["fallback"] not in [e["name"] for e in eps]
+            or out["fallback"] == out["default"]):
+        out["fallback"] = ""
     return out
 
 
@@ -114,6 +121,13 @@ def validate(cfg) -> str:
     if default and default not in [str(e.get("name", "")).strip()
                                    for e in cfg["endpoints"]]:
         return "Default endpoint '{}' is not in the list.".format(default)
+    fallback = str(cfg.get("fallback", "")).strip()
+    if fallback and fallback not in [str(e.get("name", "")).strip()
+                                     for e in cfg["endpoints"]]:
+        return "Default fallback '{}' is not in the list.".format(fallback)
+    if fallback and fallback == default:
+        return ("The default fallback must differ from the default "
+                "endpoint.")
     return ""
 
 
